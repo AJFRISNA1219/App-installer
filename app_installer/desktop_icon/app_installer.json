@@ -1,0 +1,24 @@
+{
+ "app": "app_installer",
+ "creation": "2026-12-04 16:30:00.000000",
+ "docstatus": 0,
+ "doctype": "Desktop Icon",
+ "hidden": 0,
+ "icon": "download",
+ "icon_type": "Link",
+ "idx": 20,
+ "label": "App Installer",
+ "link_to": "App Installer",
+ "link_type": "Workspace Sidebar",
+ "modified": "2026-12-04 16:30:00.000000",
+ "modified_by": "Administrator",
+ "name": "App Installer",
+ "owner": "Administrator",
+ "restrict_removal": 0,
+ "roles": [
+  {
+   "role": "System Manager"
+  }
+ ],
+ "standard": 1
+}

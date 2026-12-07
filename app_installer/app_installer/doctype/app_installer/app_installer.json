@@ -1,0 +1,82 @@
+{
+ "actions": [],
+ "autoname": "field:app_name",
+ "creation": "2026-12-04 16:30:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "app_name",
+  "repo_link",
+  "branch",
+  "status",
+  "install_btn",
+  "log"
+ ],
+ "fields": [
+  {
+   "fieldname": "app_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "App Name",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "repo_link",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "GitHub Repository Link",
+   "reqd": 1
+  },
+  {
+   "default": "main",
+   "fieldname": "branch",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Branch",
+   "reqd": 1
+  },
+  {
+   "default": "Not Installed",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Status",
+   "options": "Not Installed\nInstalling\nInstalled\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "install_btn",
+   "fieldtype": "Button",
+   "label": "Install"
+  },
+  {
+   "fieldname": "log",
+   "fieldtype": "Code",
+   "label": "Install Log",
+   "options": "Shell",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-04 16:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "App Installer",
+ "name": "App Installer",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

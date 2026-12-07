@@ -1,0 +1,29 @@
+{
+ "app": "app_installer",
+ "creation": "2026-12-04 16:30:00.000000",
+ "docstatus": 0,
+ "doctype": "Workspace Sidebar",
+ "header_icon": "download",
+ "idx": 0,
+ "items": [
+  {
+   "child": 0,
+   "collapsible": 1,
+   "icon": "download",
+   "indent": 0,
+   "keep_closed": 0,
+   "label": "App Installer",
+   "link_to": "App Installer",
+   "link_type": "DocType",
+   "show_arrow": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-04 16:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "App Installer",
+ "name": "App Installer",
+ "owner": "Administrator",
+ "standard": 1,
+ "title": "App Installer"
+}
