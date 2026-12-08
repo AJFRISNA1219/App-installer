@@ -35,7 +35,10 @@ def _install_local_stubs():
 	frappe.get_roles = lambda user=None: getattr(frappe.local, "user_roles", ["System Manager"])
 	frappe.get_installed_apps = lambda: getattr(frappe.local, "installed_apps", ["frappe", "erpnext"])
 	frappe.enqueue = MagicMock()
-	frappe.db = types.SimpleNamespace(commit=MagicMock())
+	frappe.db = types.SimpleNamespace(
+		commit=MagicMock(),
+		exists=lambda dt, name=None: name in docs_db if dt == "App Installer" else False,
+	)
 
 	def only_for(roles):
 		allowed = {roles} if isinstance(roles, str) else set(roles)
@@ -54,14 +57,24 @@ def _install_local_stubs():
 			return True
 
 		def save(self):
+			if not getattr(self, "name", None) and getattr(self, "app_name", None):
+				self.name = self.app_name
 			docs_db[self.name] = self
 			return self
+
+		def insert(self):
+			return self.save()
 
 		def db_set(self, field, value):
 			setattr(self, field, value)
 			docs_db[self.name] = self
 
-	frappe.get_doc = lambda dt, name=None: docs_db[name]
+	def _get_doc(dt, name=None):
+		if isinstance(dt, dict):
+			return AppInstaller(**dt)
+		return docs_db[name]
+
+	frappe.get_doc = _get_doc
 
 	utils_mod = types.ModuleType("frappe.utils")
 	utils_mod.get_bench_path = lambda: "/tmp/frappe-bench"
@@ -94,7 +107,11 @@ from app_installer.app_installer.doctype.app_installer.app_installer import (
 	_get_dependency_branch,
 	_read_required_apps,
 	_run_install_job,
+	add_new_app,
+	derive_app_name_from_repo,
 	enqueue_install,
+	grant_app_access,
+	parse_grant_roles,
 	validate_app_installer_inputs,
 )
 from app_installer.permissions import has_app_permission
@@ -311,6 +328,11 @@ class TestAppInstaller(unittest.TestCase):
 			self.assertEqual(doc.status, "Installed")
 			cmds = [call.args[0] for call in mock_run.call_args_list]
 			self.assertTrue(any("get-app" in cmd and "hrms" in cmd and "version-16" in cmd for cmd in cmds))
+			self.assertTrue(any("install-app" in cmd and "hrms" in cmd and "--force" in cmd for cmd in cmds))
+			self.assertTrue(any("install-app" in cmd and "worksight_hrms" in cmd and "--force" in cmd for cmd in cmds))
+			hrms_idx = next(i for i, cmd in enumerate(cmds) if "install-app" in cmd and "hrms" in cmd)
+			ws_idx = next(i for i, cmd in enumerate(cmds) if "install-app" in cmd and "worksight_hrms" in cmd)
+			self.assertLess(hrms_idx, ws_idx)
 			self.assertTrue(all("--resolve-deps" not in cmd for cmd in cmds))
 			self.assertTrue(any("build" in cmd and "hrms" in cmd for cmd in cmds))
 
@@ -335,6 +357,111 @@ class TestAppInstaller(unittest.TestCase):
 			patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=fake_ls_remote),
 		):
 			self.assertEqual(_get_dependency_branch("hrms", "/tmp/frappe-bench"), "v16.54.1")
+
+	def test_hooks_route_matches_frappe_major_version(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		import importlib
+		import app_installer.hooks as hooks_mod
+
+		for version, expected_route in [
+			("13.52.1", "/app/app-installer"),
+			("14.80.0", "/app/app-installer"),
+			("15.45.2", "/app/app-installer"),
+			("16.63.1", "/desk/app-installer"),
+		]:
+			with patch.object(frappe, "__version__", version):
+				importlib.reload(hooks_mod)
+				self.assertEqual(hooks_mod.add_to_apps_screen[0]["route"], expected_route)
+
+	def test_legacy_cli_flag_fallback_retries_without_unsupported_flags(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		doc = AppInstaller(
+			name="sl_bank_reconciliation",
+			app_name="sl_bank_reconciliation",
+			repo_link="https://github.com/JeeshanAakila/ERPNext_Master.git",
+			branch="main",
+			status="Installing",
+		)
+		doc.save()
+
+		def fake_run(cmd, **kwargs):
+			if "--skip-assets" in cmd:
+				return subprocess.CompletedProcess(
+					args=cmd, returncode=2, stdout="", stderr="Error: No such option: --skip-assets\n"
+				)
+			if "--force" in cmd:
+				return subprocess.CompletedProcess(
+					args=cmd, returncode=2, stdout="", stderr="Error: No such option: --force\n"
+				)
+			return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK\n", stderr="")
+
+		with (
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_run) as mock_run,
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.os.path.isdir", return_value=False),
+			patch("app_installer.app_installer.doctype.app_installer.app_installer._read_required_apps", return_value=[]),
+			patch("app_installer.app_installer.doctype.app_installer.app_installer._ensure_app_in_apps_txt", return_value=True),
+		):
+			_run_install_job("sl_bank_reconciliation")
+
+		self.assertEqual(doc.status, "Installed")
+		cmds = [call.args[0] for call in mock_run.call_args_list]
+		self.assertTrue(any("get-app" in cmd and "--skip-assets" not in cmd for cmd in cmds))
+		self.assertTrue(any("install-app" in cmd and "--force" not in cmd for cmd in cmds))
+
+	def test_derive_app_name_and_add_new_app_with_access(self):
+		self.assertEqual(
+			derive_app_name_from_repo("https://github.com/sivathees/erpnext_sri_lanka.git"),
+			"erpnext_sri_lanka",
+		)
+		self.assertEqual(derive_app_name_from_repo("https://github.com/org/my-cool.app/"), "my_cool_app")
+		self.assertEqual(parse_grant_roles(" System Manager, HR Manager , System Manager "), ["System Manager", "HR Manager"])
+		self.assertEqual(parse_grant_roles(""), ["System Manager"])
+
+		if HAS_REAL_FRAPPE:
+			return
+
+		doc = AppInstaller(
+			repo_link=" https://github.com/AfhamSathath/worksight_hrms.git ",
+			app_name="",
+			branch="",
+		)
+		doc.before_validate()
+		doc.validate()
+		self.assertEqual(doc.app_name, "worksight_hrms")
+		self.assertEqual(doc.branch, "main")
+
+		res = add_new_app(
+			repo_link="https://github.com/AfhamSathath/worksight_hrms.git",
+			grant_roles="System Manager, HR Manager",
+			install_now=0,
+		)
+		self.assertEqual(res["name"], "worksight_hrms")
+		self.assertEqual(res["status"], "Not Installed")
+
+		# Updating existing entry and queueing install works cleanly
+		res2 = add_new_app(
+			repo_link="https://github.com/AfhamSathath/worksight_hrms.git",
+			branch="main",
+			grant_roles="System Manager, HR Manager",
+			install_now=1,
+		)
+		self.assertEqual(res2["status"], "Installing")
+		frappe.enqueue.assert_called_once()
+
+		# Stuck Installing rejects normal enqueue, allows force_retry=1
+		with self.assertRaises(frappe.ValidationError):
+			enqueue_install("worksight_hrms")
+		retry_res = enqueue_install("worksight_hrms", force_retry=1)
+		self.assertEqual(retry_res["status"], "Installing")
+
+		# grant_app_access configures access and logs result
+		access_res = grant_app_access("worksight_hrms", roles="System Manager, HR User")
+		self.assertEqual(access_res["roles"], ["System Manager", "HR User"])
+		self.assertIn("Configure App Access", _DOCS_DB["worksight_hrms"].log)
 
 
 if __name__ == "__main__":

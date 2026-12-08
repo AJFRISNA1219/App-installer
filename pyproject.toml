@@ -4,7 +4,7 @@ authors = [
     { name = "Jeeshan Aakila", email = "jishanaakila11@gmail.com" }
 ]
 description = "Install standalone Frappe apps from GitHub directly inside ERPNext Desk"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 readme = "README.md"
 dynamic = ["version"]
 dependencies = []

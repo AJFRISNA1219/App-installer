@@ -1,3 +1,16 @@
+def _get_app_route():
+	"""Return the Desk route format matching the running Frappe major version."""
+	try:
+		import frappe
+
+		major = str(getattr(frappe, "__version__", "") or "").split(".", 1)[0].strip()
+		if major.isdigit() and int(major) <= 15:
+			return "/app/app-installer"
+	except Exception:
+		pass
+	return "/desk/app-installer"
+
+
 app_name = "app_installer"
 app_title = "App Installer"
 app_publisher = "Jeeshan Aakila"
@@ -12,7 +25,7 @@ add_to_apps_screen = [
 		"name": "app_installer",
 		"logo": "/assets/frappe/images/frappe-framework-logo.svg",
 		"title": "App Installer",
-		"route": "/desk/app-installer",
+		"route": _get_app_route(),
 		"has_permission": "app_installer.permissions.has_app_permission",
 	}
 ]
