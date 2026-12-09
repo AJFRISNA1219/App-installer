@@ -27,7 +27,6 @@
   {
    "fieldname": "repo_link",
    "fieldtype": "Data",
-   "in_list_view": 1,
    "label": "GitHub Repository Link",
    "reqd": 1
   },
@@ -44,7 +43,6 @@
    "default": "main",
    "fieldname": "branch",
    "fieldtype": "Data",
-   "in_list_view": 1,
    "label": "Branch",
    "reqd": 1
   },
@@ -82,7 +80,6 @@
    "default": "Unknown",
    "fieldname": "update_status",
    "fieldtype": "Select",
-   "in_list_view": 1,
    "label": "Update Status",
    "options": "Unknown\nUp to Date\nUpdate Available\nUpdating",
    "read_only": 1
@@ -138,7 +135,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-09 10:15:00.000000",
+ "modified": "2026-12-09 15:15:00.000000",
  "modified_by": "Administrator",
  "module": "App Installer",
  "name": "App Installer",
@@ -156,5 +153,6 @@
  "quick_entry": 1,
  "sort_field": "modified",
  "sort_order": "DESC",
- "states": []
+ "states": [],
+ "title_field": "app_name"
 }

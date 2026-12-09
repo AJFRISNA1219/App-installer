@@ -763,6 +763,64 @@ class TestAppInstaller(unittest.TestCase):
 		self.assertEqual(cmds[2][-2:], ["remove-app", "sl_bank_reconciliation"])
 		self.assertIn("clear-cache", cmds[3])
 
+	def test_check_updates_fetch_head_fallback_and_list_view_columns(self):
+		import json
+
+		json_path = os.path.join(os.path.dirname(__file__), "app_installer.json")
+		with open(json_path, encoding="utf-8") as fh:
+			meta = json.load(fh)
+		self.assertEqual(meta.get("title_field"), "app_name")
+		list_fields = [f["fieldname"] for f in meta["fields"] if f.get("in_list_view")]
+		self.assertEqual(
+			set(list_fields),
+			{"app_name", "status", "installed_version", "available_version"},
+		)
+
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			init_dir = os.path.join(tmpdir, "apps", "hrms", "hrms")
+			os.makedirs(init_dir, exist_ok=True)
+			with open(os.path.join(init_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "16.60.2"\n')
+
+			doc = AppInstaller(
+				name="hrms",
+				app_name="hrms",
+				repo_link="https://github.com/frappe/hrms.git",
+				branch="version-16",
+				status="Installed",
+				update_status="Unknown",
+			)
+			doc.save()
+
+			def fake_single_branch_git(cmd, **kwargs):
+				if cmd[:2] == ["git", "fetch"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+				if cmd == ["git", "rev-parse", "--verify", "origin/version-16"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=128, stdout="", stderr="not found")
+				if cmd == ["git", "rev-parse", "--verify", "FETCH_HEAD"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="deadbeef\n", stderr="")
+				if cmd == ["git", "show", "FETCH_HEAD:hrms/__init__.py"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='__version__ = "16.61.0"\n', stderr="")
+				if cmd == ["git", "rev-list", "--count", "HEAD..FETCH_HEAD"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="4\n", stderr="")
+				if cmd == ["git", "log", "-1", "--format=%h %s", "FETCH_HEAD"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="deadbee release 16.61.0\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_single_branch_git),
+			):
+				res = check_updates("hrms")
+
+			self.assertEqual(res["installed_version"], "16.60.2")
+			self.assertEqual(res["available_version"], "16.61.0")
+			self.assertEqual(res["commits_behind"], 4)
+			self.assertEqual(res["update_status"], "Update Available")
+
 
 if __name__ == "__main__":
 	unittest.main(verbosity=2)

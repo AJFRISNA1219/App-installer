@@ -24,7 +24,7 @@ CORE_APP_REPOS = {
 	"hrms": "https://github.com/frappe/hrms.git",
 	"payments": "https://github.com/frappe/payments.git",
 	"webshop": "https://github.com/frappe/webshop.git",
-	"app_installer": "https://github.com/JeeshanAakila/app_installer.git",
+	"app_installer": "https://github.com/JeeshanAakila/App-installer.git",
 }
 
 
@@ -152,6 +152,21 @@ def _detect_git_repo_and_branch(bench_dir: str, app_name: str) -> tuple:
 			cand = (branch_res.stdout or "").strip()
 			if cand and cand != "HEAD" and ".." not in cand and BRANCH_PATTERN.match(cand):
 				branch = cand
+			elif cand == "HEAD":
+				sym_res = subprocess.run(
+					["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+					cwd=app_path,
+					capture_output=True,
+					text=True,
+					check=False,
+					timeout=15,
+				)
+				if sym_res.returncode == 0:
+					sym = _strip_prefix((sym_res.stdout or "").strip(), "origin/")
+					if sym and ".." not in sym and BRANCH_PATTERN.match(sym):
+						branch = sym
+				elif app_name in ("frappe", "erpnext", "hrms", "payments", "webshop"):
+					branch = _get_frappe_major_branch() or "main"
 
 	if not GITHUB_URL_PATTERN.match(repo_link):
 		repo_link = CORE_APP_REPOS.get(app_name, "")
@@ -499,6 +514,68 @@ def sync_installed_apps() -> Dict[str, object]:
 	}
 
 
+def _resolve_remote_ref(app_path: str, branch: str) -> str:
+	"""Resolve origin/<branch> or fall back to FETCH_HEAD for single-branch or tag clones."""
+	origin_ref = "origin/{0}".format(branch)
+	verify_origin = subprocess.run(
+		["git", "rev-parse", "--verify", origin_ref],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if verify_origin.returncode == 0:
+		return origin_ref
+
+	verify_fetch = subprocess.run(
+		["git", "rev-parse", "--verify", "FETCH_HEAD"],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if verify_fetch.returncode == 0:
+		return "FETCH_HEAD"
+	return origin_ref
+
+
+def _read_remote_version(app_path: str, remote_ref: str, app_name: str) -> str:
+	"""Read remote __version__ from <app>/__init__.py, nested path, or static pyproject.toml."""
+	candidates = [
+		"{0}:{1}/__init__.py".format(remote_ref, app_name),
+		"{0}:{1}/{1}/__init__.py".format(remote_ref, app_name),
+	]
+	for spec in candidates:
+		show_res = subprocess.run(
+			["git", "show", spec],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		if show_res.returncode == 0:
+			ver = _extract_version_from_source(show_res.stdout)
+			if ver:
+				return ver
+
+	pyproject_res = subprocess.run(
+		["git", "show", "{0}:pyproject.toml".format(remote_ref)],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if pyproject_res.returncode == 0 and pyproject_res.stdout:
+		match = re.search(r"""^version\s*=\s*['"]([^'"]+)['"]""", pyproject_res.stdout, re.MULTILINE)
+		if match:
+			return match.group(1).strip()
+	return ""
+
+
 def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	"""Fetch remote branch metadata for an installed app and persist update status fields."""
 	app_name = (getattr(doc, "app_name", None) or "").strip()
@@ -517,27 +594,28 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	installed_ver = _read_installed_version(bench_dir, app_name)
 
 	fetch_res = subprocess.run(
-		["git", "fetch", "origin", branch],
+		["git", "fetch", "--no-tags", "origin", branch],
 		cwd=app_path,
 		capture_output=True,
 		text=True,
 		check=False,
-		timeout=30,
+		timeout=90,
 	)
+	if fetch_res.returncode != 0:
+		fetch_res = subprocess.run(
+			["git", "fetch", "origin", branch],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=90,
+		)
 	if fetch_res.returncode != 0:
 		err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
 		raise RuntimeError(err_msg)
 
-	remote_ref = "origin/{0}".format(branch)
-	show_res = subprocess.run(
-		["git", "show", "{0}:{1}/__init__.py".format(remote_ref, app_name)],
-		cwd=app_path,
-		capture_output=True,
-		text=True,
-		check=False,
-		timeout=15,
-	)
-	available_ver = _extract_version_from_source(show_res.stdout) if show_res.returncode == 0 else ""
+	remote_ref = _resolve_remote_ref(app_path, branch)
+	available_ver = _read_remote_version(app_path, remote_ref, app_name)
 
 	rev_res = subprocess.run(
 		["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
@@ -552,6 +630,41 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		count_str = (rev_res.stdout or "").strip()
 		if count_str.isdigit():
 			commits_behind = int(count_str)
+
+	if commits_behind == 0:
+		local_sha = subprocess.run(
+			["git", "rev-parse", "HEAD"],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		remote_sha = subprocess.run(
+			["git", "rev-parse", remote_ref],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		l_hash = (local_sha.stdout or "").strip()
+		r_hash = (remote_sha.stdout or "").strip()
+		if local_sha.returncode == 0 and remote_sha.returncode == 0 and l_hash and r_hash and l_hash != r_hash:
+			# Check whether HEAD already contains remote_ref (e.g. local ahead) before marking behind
+			anc_res = subprocess.run(
+				["git", "merge-base", "--is-ancestor", remote_ref, "HEAD"],
+				cwd=app_path,
+				capture_output=True,
+				text=True,
+				check=False,
+				timeout=15,
+			)
+			if anc_res.returncode != 0:
+				commits_behind = 1
+
+	if not available_ver and commits_behind == 0 and installed_ver:
+		available_ver = installed_ver
 
 	log_res = subprocess.run(
 		["git", "log", "-1", "--format=%h %s", remote_ref],

@@ -101,7 +101,28 @@ function queue_row_action(doc, method, freeze_message, alert_template) {
 }
 
 frappe.listview_settings["App Installer"] = {
-	add_fields: ["status", "installed_version", "available_version", "update_status", "commits_behind"],
+	hide_name_column: true,
+	add_fields: ["status", "app_name", "installed_version", "available_version", "update_status", "commits_behind"],
+
+	formatters: {
+		available_version(value, df, doc) {
+			var esc = frappe.utils.escape_html;
+			var ver = (value || "").trim();
+			var update_status = (doc && doc.update_status) || "Unknown";
+			var color_map = {
+				"Update Available": "blue",
+				"Up to Date": "green",
+				Updating: "orange",
+				Unknown: "gray",
+			};
+			var color = color_map[update_status] || "gray";
+			var badge = `<span class="indicator-pill ${color}" style="margin-left: 6px;">${esc(__(update_status))}</span>`;
+			var ver_html = ver
+				? `<span>${esc(ver)}</span>`
+				: `<span class="text-muted">&mdash;</span>`;
+			return ver_html + badge;
+		},
+	},
 
 	onload(listview) {
 		listview.page.add_inner_button(__("Add New App"), () => open_add_new_app_dialog(listview));
@@ -114,10 +135,28 @@ frappe.listview_settings["App Installer"] = {
 					var res = r.message || {};
 					var updates = (res.updates_available || []).length;
 					var checked = (res.checked || []).length;
+					var errors = res.errors || [];
 					frappe.show_alert({
 						message: __("Checked {0} app(s): {1} update(s) available.", [checked, updates]),
-						indicator: updates ? "blue" : "green",
+						indicator: errors.length ? "orange" : updates ? "blue" : "green",
 					});
+					if (errors.length) {
+						var err_lines = errors
+							.map(
+								(e) =>
+									"<li><strong>" +
+									frappe.utils.escape_html(e.name || "") +
+									":</strong> " +
+									frappe.utils.escape_html(e.error || "") +
+									"</li>"
+							)
+							.join("");
+						frappe.msgprint({
+							title: __("Some Update Checks Failed"),
+							indicator: "orange",
+							message: "<ul>" + err_lines + "</ul>",
+						});
+					}
 					listview.refresh();
 				},
 			});
