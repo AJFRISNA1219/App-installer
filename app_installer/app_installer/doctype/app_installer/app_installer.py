@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import ast
+import datetime
+import importlib
 import os
 import re
 import shutil
 import subprocess
+from typing import Dict, List, Optional
 
 import frappe
 from frappe import _
@@ -14,6 +17,145 @@ from frappe.utils import get_bench_path
 APP_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
 GITHUB_URL_PATTERN = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?\Z")
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9_./-]+\Z")
+PROTECTED_CORE_APPS = frozenset({"frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"})
+CORE_APP_REPOS = {
+	"frappe": "https://github.com/frappe/frappe.git",
+	"erpnext": "https://github.com/frappe/erpnext.git",
+	"hrms": "https://github.com/frappe/hrms.git",
+	"payments": "https://github.com/frappe/payments.git",
+	"webshop": "https://github.com/frappe/webshop.git",
+	"app_installer": "https://github.com/JeeshanAakila/app_installer.git",
+}
+
+
+def is_protected_core_app(app_name: Optional[str]) -> bool:
+	"""Return True if app_name is a protected core/framework app."""
+	return (app_name or "").strip() in PROTECTED_CORE_APPS
+
+
+def _now_timestamp() -> str:
+	"""Return current timestamp string across real Frappe and lightweight stubs."""
+	now_fn = getattr(getattr(frappe, "utils", None), "now_datetime", None)
+	if callable(now_fn):
+		try:
+			return str(now_fn())
+		except Exception:
+			pass
+	return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _extract_version_from_source(source: str) -> str:
+	"""Safely extract __version__ from Python __init__.py source without importing it."""
+	if not source:
+		return ""
+	try:
+		tree = ast.parse(source)
+		for node in tree.body:
+			value_node = None
+			if isinstance(node, ast.Assign):
+				for target in node.targets:
+					if isinstance(target, ast.Name) and target.id == "__version__":
+						value_node = node.value
+						break
+			elif isinstance(node, ast.AnnAssign):
+				if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+					value_node = node.value
+			if value_node is not None:
+				val = ast.literal_eval(value_node)
+				if val is not None:
+					return str(val).strip()
+	except Exception:
+		pass
+
+	match = re.search(
+		r"""^__version__\s*(?::[^=]+)?=\s*['"]([^'"]+)['"]""",
+		source,
+		re.MULTILINE,
+	)
+	return match.group(1).strip() if match else ""
+
+
+def _read_installed_version(bench_dir: str, app_name: str) -> str:
+	"""Read installed __version__ from apps/<app>/<app>/__init__.py, falling back to module import."""
+	init_path = os.path.join(bench_dir, "apps", app_name, app_name, "__init__.py")
+	if os.path.isfile(init_path):
+		try:
+			with open(init_path, encoding="utf-8") as fh:
+				ver = _extract_version_from_source(fh.read())
+			if ver:
+				return ver
+		except Exception:
+			pass
+
+	get_module = getattr(frappe, "get_module", None)
+	if callable(get_module):
+		try:
+			mod = get_module(app_name)
+			ver = getattr(mod, "__version__", None)
+			if ver:
+				return str(ver).strip()
+		except Exception:
+			pass
+
+	try:
+		mod = importlib.import_module(app_name)
+		ver = getattr(mod, "__version__", None)
+		if ver:
+			return str(ver).strip()
+	except Exception:
+		pass
+	return ""
+
+
+def _normalize_github_url(raw_url: str) -> str:
+	"""Normalize SSH or HTTP GitHub remote URLs into HTTPS form accepted by validation."""
+	url = (raw_url or "").strip()
+	if not url:
+		return ""
+	if url.startswith("git@github.com:"):
+		path = _strip_prefix(url, "git@github.com:").lstrip("/")
+		url = "https://github.com/{0}".format(path)
+	elif url.startswith("ssh://git@github.com/"):
+		path = _strip_prefix(url, "ssh://git@github.com/").lstrip("/")
+		url = "https://github.com/{0}".format(path)
+	elif url.startswith("http://github.com/"):
+		url = "https://github.com/{0}".format(_strip_prefix(url, "http://github.com/"))
+	return url
+
+
+def _detect_git_repo_and_branch(bench_dir: str, app_name: str) -> tuple:
+	"""Best-effort detection of (repo_link, branch) from an app's git checkout."""
+	app_path = os.path.join(bench_dir, "apps", app_name)
+	repo_link = ""
+	branch = "main"
+	if os.path.isdir(os.path.join(app_path, ".git")):
+		remote_res = subprocess.run(
+			["git", "config", "--get", "remote.origin.url"],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		if remote_res.returncode == 0:
+			repo_link = _normalize_github_url(remote_res.stdout)
+
+		branch_res = subprocess.run(
+			["git", "rev-parse", "--abbrev-ref", "HEAD"],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		if branch_res.returncode == 0:
+			cand = (branch_res.stdout or "").strip()
+			if cand and cand != "HEAD" and ".." not in cand and BRANCH_PATTERN.match(cand):
+				branch = cand
+
+	if not GITHUB_URL_PATTERN.match(repo_link):
+		repo_link = CORE_APP_REPOS.get(app_name, "")
+	return repo_link, branch
 
 
 def _strip_prefix(value: str, prefix: str) -> str:
@@ -203,8 +345,7 @@ def add_new_app(
 	if existing:
 		doc = frappe.get_doc("App Installer", clean_app)
 		doc.check_permission("write")
-		if doc.status == "Installing":
-			frappe.throw(_("Installation is already in progress for {0}.").format(doc.name))
+		_check_busy_state(doc)
 		doc.repo_link = clean_repo
 		doc.branch = clean_branch
 		doc.grant_roles = clean_roles
@@ -269,8 +410,10 @@ def enqueue_install(name: str, force_retry: int | bool = 0) -> dict:
 		doc.before_validate()
 	validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch)
 
-	if doc.status == "Installing" and not int(force_retry or 0):
-		frappe.throw(_("Installation is already in progress for {0}.").format(doc.name))
+	if doc.status in ("Installing", "Uninstalling") and not int(force_retry or 0):
+		frappe.throw(_("Action is already in progress for {0} ({1}).").format(doc.name, doc.status))
+	if getattr(doc, "update_status", None) == "Updating":
+		frappe.throw(_("Update is already in progress for {0}.").format(doc.name))
 
 	doc.status = "Installing"
 	doc.log = "Queued installation...\n"
@@ -282,6 +425,344 @@ def enqueue_install(name: str, force_retry: int | bool = 0) -> dict:
 		queue="long",
 		timeout=1800,
 		app_doc_name=doc.name,
+	)
+	return {"name": doc.name, "status": doc.status}
+
+
+def _check_busy_state(doc) -> None:
+	"""Throw if any background install/update/uninstall job is currently active on doc."""
+	if getattr(doc, "status", None) in ("Installing", "Uninstalling"):
+		frappe.throw(_("Operation '{0}' is already in progress for {1}.").format(doc.status, doc.name))
+	if getattr(doc, "update_status", None) == "Updating":
+		frappe.throw(_("Update is already in progress for {0}.").format(doc.name))
+
+
+@frappe.whitelist(methods=["POST"])
+def sync_installed_apps() -> Dict[str, object]:
+	"""Scan frappe.get_installed_apps() and create/update App Installer version records."""
+	_require_app_installer_access("write")
+	bench_dir = get_bench_path()
+	installed_apps = list(frappe.get_installed_apps() or [])
+	created: List[str] = []
+	updated: List[str] = []
+	skipped: List[str] = []
+
+	db_exists = getattr(getattr(frappe, "db", None), "exists", None)
+	for app_name in installed_apps:
+		if not APP_NAME_PATTERN.match(app_name or ""):
+			skipped.append(app_name)
+			continue
+
+		installed_ver = _read_installed_version(bench_dir, app_name)
+		exists = bool(db_exists("App Installer", app_name)) if callable(db_exists) else False
+		if exists:
+			doc = frappe.get_doc("App Installer", app_name)
+			doc.check_permission("write")
+			if doc.status not in ("Installing", "Uninstalling") and getattr(doc, "update_status", None) != "Updating":
+				doc.status = "Installed"
+				doc.installed_version = installed_ver
+				if not getattr(doc, "update_status", None):
+					doc.update_status = "Unknown"
+				doc.save()
+			updated.append(app_name)
+		else:
+			repo_link, branch = _detect_git_repo_and_branch(bench_dir, app_name)
+			if not repo_link or not GITHUB_URL_PATTERN.match(repo_link):
+				skipped.append(app_name)
+				continue
+			doc = frappe.get_doc(
+				{
+					"doctype": "App Installer",
+					"app_name": app_name,
+					"repo_link": repo_link,
+					"branch": branch,
+					"grant_roles": "System Manager",
+					"status": "Installed",
+					"installed_version": installed_ver,
+					"update_status": "Unknown",
+					"commits_behind": 0,
+				}
+			)
+			doc.check_permission("create")
+			if hasattr(doc, "insert"):
+				doc.insert()
+			else:
+				doc.save()
+			created.append(app_name)
+
+	frappe.db.commit()
+	return {
+		"created": created,
+		"updated": updated,
+		"skipped": skipped,
+		"total": len(installed_apps),
+	}
+
+
+def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
+	"""Fetch remote branch metadata for an installed app and persist update status fields."""
+	app_name = (getattr(doc, "app_name", None) or "").strip()
+	branch = (getattr(doc, "branch", None) or "").strip() or "main"
+	if not APP_NAME_PATTERN.match(app_name):
+		raise ValueError("Invalid app name: {0}".format(app_name))
+	if ".." in branch or not BRANCH_PATTERN.match(branch):
+		raise ValueError("Invalid branch name: {0}".format(branch))
+
+	app_path = os.path.join(bench_dir, "apps", app_name)
+	if not os.path.isdir(app_path):
+		raise RuntimeError("App directory not found: {0}".format(app_path))
+
+	prev_update_status = getattr(doc, "update_status", None) or "Unknown"
+	prev_commit_summary = getattr(doc, "latest_commit_summary", None) or ""
+	installed_ver = _read_installed_version(bench_dir, app_name)
+
+	fetch_res = subprocess.run(
+		["git", "fetch", "origin", branch],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=30,
+	)
+	if fetch_res.returncode != 0:
+		err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
+		raise RuntimeError(err_msg)
+
+	remote_ref = "origin/{0}".format(branch)
+	show_res = subprocess.run(
+		["git", "show", "{0}:{1}/__init__.py".format(remote_ref, app_name)],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	available_ver = _extract_version_from_source(show_res.stdout) if show_res.returncode == 0 else ""
+
+	rev_res = subprocess.run(
+		["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	commits_behind = 0
+	if rev_res.returncode == 0:
+		count_str = (rev_res.stdout or "").strip()
+		if count_str.isdigit():
+			commits_behind = int(count_str)
+
+	log_res = subprocess.run(
+		["git", "log", "-1", "--format=%h %s", remote_ref],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	latest_summary = (log_res.stdout or "").strip() if log_res.returncode == 0 else ""
+
+	version_differs = bool(installed_ver and available_ver and installed_ver != available_ver)
+	new_update_status = "Update Available" if (commits_behind > 0 or version_differs) else "Up to Date"
+	if prev_update_status == "Updating":
+		new_update_status = "Updating"
+
+	checked_at = _now_timestamp()
+	doc.db_set("installed_version", installed_ver)
+	doc.db_set("available_version", available_ver)
+	doc.db_set("commits_behind", commits_behind)
+	doc.db_set("latest_commit_summary", latest_summary)
+	doc.db_set("last_checked", checked_at)
+	doc.db_set("update_status", new_update_status)
+
+	return {
+		"name": doc.name,
+		"app_name": app_name,
+		"installed_version": installed_ver,
+		"available_version": available_ver,
+		"commits_behind": commits_behind,
+		"latest_commit_summary": latest_summary,
+		"last_checked": checked_at,
+		"update_status": new_update_status,
+		"previous_update_status": prev_update_status,
+		"previous_commit_summary": prev_commit_summary,
+	}
+
+
+def _get_installed_installer_names() -> List[str]:
+	"""Return names of all App Installer records currently marked Installed."""
+	if hasattr(frappe, "get_all"):
+		return list(frappe.get_all("App Installer", filters={"status": "Installed"}, pluck="name") or [])
+	return []
+
+
+@frappe.whitelist(methods=["POST"])
+def check_updates(name: Optional[str] = None) -> Dict[str, object]:
+	"""Check upstream Git branch updates for one App Installer record or all Installed apps."""
+	_require_app_installer_access("write")
+	bench_dir = get_bench_path()
+
+	if name:
+		doc = frappe.get_doc("App Installer", name)
+		doc.check_permission("write")
+		try:
+			result = _check_app_updates(doc, bench_dir)
+		except Exception as exc:
+			frappe.throw(_("Update check failed for {0}: {1}").format(doc.app_name, str(exc)))
+		frappe.db.commit()
+		return result
+
+	checked: List[Dict[str, object]] = []
+	updates_available: List[str] = []
+	errors: List[Dict[str, str]] = []
+	for doc_name in _get_installed_installer_names():
+		try:
+			doc = frappe.get_doc("App Installer", doc_name)
+			doc.check_permission("write")
+			res = _check_app_updates(doc, bench_dir)
+			checked.append(res)
+			if res["update_status"] == "Update Available":
+				updates_available.append(res["app_name"])
+		except Exception as exc:
+			errors.append({"name": doc_name, "error": str(exc)})
+
+	frappe.db.commit()
+	return {
+		"checked": checked,
+		"updates_available": updates_available,
+		"errors": errors,
+	}
+
+
+def _notify_system_managers_of_update(doc, update_info: Dict[str, object]) -> None:
+	"""Create Notification Log alerts for System Manager users when a new app update is detected."""
+	db_exists = getattr(getattr(frappe, "db", None), "exists", None)
+	if not callable(db_exists) or not db_exists("DocType", "Notification Log"):
+		return
+	if not hasattr(frappe, "get_all"):
+		return
+
+	sm_users = frappe.get_all(
+		"Has Role",
+		filters={"parenttype": "User", "role": "System Manager"},
+		pluck="parent",
+	)
+	if not sm_users:
+		return
+
+	enabled_users = frappe.get_all(
+		"User",
+		filters={"name": ["in", list(set(sm_users))], "enabled": 1},
+		pluck="name",
+	)
+	app_name = update_info.get("app_name") or doc.app_name
+	avail = update_info.get("available_version") or ""
+	behind = update_info.get("commits_behind") or 0
+	summary = update_info.get("latest_commit_summary") or ""
+	detail = avail if avail else "{0} commit(s) behind".format(behind)
+	subject = _("Update available for {0}: {1}").format(app_name, detail)
+
+	for user in sorted(set(enabled_users or [])):
+		if user == "Guest":
+			continue
+		notif = frappe.get_doc(
+			{
+				"doctype": "Notification Log",
+				"for_user": user,
+				"from_user": "Administrator",
+				"subject": subject,
+				"type": "Alert",
+				"document_type": "App Installer",
+				"document_name": doc.name,
+				"email_content": summary or subject,
+			}
+		)
+		notif.insert(ignore_permissions=True)
+
+
+def scheduled_check_updates() -> Dict[str, object]:
+	"""Hourly scheduler job that checks Installed apps and alerts System Managers on new updates."""
+	db_exists = getattr(getattr(frappe, "db", None), "exists", None)
+	if callable(db_exists) and not db_exists("DocType", "App Installer"):
+		return {"checked": 0, "notified": []}
+
+	bench_dir = get_bench_path()
+	checked_count = 0
+	notified: List[str] = []
+
+	for doc_name in _get_installed_installer_names():
+		try:
+			doc = frappe.get_doc("App Installer", doc_name)
+			res = _check_app_updates(doc, bench_dir)
+			checked_count += 1
+			if res["update_status"] == "Update Available" and (
+				res["previous_update_status"] != "Update Available"
+				or (res["latest_commit_summary"] and res["latest_commit_summary"] != res["previous_commit_summary"])
+			):
+				_notify_system_managers_of_update(doc, res)
+				notified.append(doc.app_name)
+		except Exception:
+			continue
+
+	frappe.db.commit()
+	return {"checked": checked_count, "notified": notified}
+
+
+@frappe.whitelist(methods=["POST"])
+def enqueue_update(name: str) -> Dict[str, object]:
+	"""Queue a long background job to fast-forward update, migrate, build, and clear cache."""
+	_require_app_installer_access("write")
+
+	doc = frappe.get_doc("App Installer", name)
+	doc.check_permission("write")
+	if hasattr(doc, "before_validate"):
+		doc.before_validate()
+	validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch)
+	_check_busy_state(doc)
+	if doc.status != "Installed":
+		frappe.throw(_("App {0} must be Installed before updating.").format(doc.app_name))
+
+	doc.update_status = "Updating"
+	doc.log = "Queued update...\n"
+	doc.save()
+	frappe.db.commit()
+
+	frappe.enqueue(
+		"app_installer.app_installer.doctype.app_installer.app_installer._run_update_job",
+		queue="long",
+		timeout=1800,
+		app_doc_name=doc.name,
+	)
+	return {"name": doc.name, "status": doc.status, "update_status": doc.update_status}
+
+
+@frappe.whitelist(methods=["POST"])
+def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object]:
+	"""Queue a long background job to safely uninstall a non-core app from the site/bench."""
+	_require_app_installer_access("write")
+
+	doc = frappe.get_doc("App Installer", name)
+	doc.check_permission("write")
+	if is_protected_core_app(doc.app_name):
+		frappe.throw(_("Cannot uninstall protected core app '{0}'.").format(doc.app_name))
+	if not APP_NAME_PATTERN.match(doc.app_name or ""):
+		frappe.throw(_("Invalid App Name: {0}").format(doc.app_name))
+	_check_busy_state(doc)
+	if doc.status != "Installed":
+		frappe.throw(_("App {0} is not currently Installed.").format(doc.app_name))
+
+	doc.status = "Uninstalling"
+	doc.log = "Queued uninstall...\n"
+	doc.save()
+	frappe.db.commit()
+
+	frappe.enqueue(
+		"app_installer.app_installer.doctype.app_installer.app_installer._run_uninstall_job",
+		queue="long",
+		timeout=1800,
+		app_doc_name=doc.name,
+		remove_from_bench=1 if int(remove_from_bench or 0) else 0,
 	)
 	return {"name": doc.name, "status": doc.status}
 
@@ -544,10 +1025,142 @@ def _run_install_job(app_doc_name: str) -> None:
 			doc.db_set("log", "\n\n".join(log_sections))
 
 		doc.db_set("status", "Installed")
+		installed_ver = _read_installed_version(bench_dir, doc.app_name)
+		doc.db_set("installed_version", installed_ver)
+		doc.db_set("available_version", installed_ver)
+		doc.db_set("commits_behind", 0)
+		doc.db_set("update_status", "Up to Date")
+		doc.db_set("last_checked", _now_timestamp())
 		frappe.db.commit()
 
 	except Exception as exc:
-		log_sections.append(f"=== Error ===\n{exc}")
+		log_sections.append("=== Error ===\n{0}".format(exc))
+		doc.db_set("log", "\n\n".join(log_sections))
+		doc.db_set("status", "Failed")
+		frappe.db.commit()
+
+
+def _execute_logged_step(
+	doc,
+	log_sections: List[str],
+	title: str,
+	cmd_list: List[str],
+	cwd: str,
+	fail_field: str = "status",
+	fail_value: str = "Failed",
+) -> bool:
+	"""Run a subprocess command without shell, stream output to doc.log, and mark failure state."""
+	result = subprocess.run(
+		cmd_list,
+		cwd=cwd,
+		capture_output=True,
+		text=True,
+		check=False,
+	)
+	log_sections.append(_format_step_output(title, cmd_list, result))
+	doc.db_set("log", "\n\n".join(log_sections))
+	frappe.db.commit()
+	if result.returncode != 0:
+		doc.db_set(fail_field, fail_value)
+		frappe.db.commit()
+		return False
+	return True
+
+
+def _run_update_job(app_doc_name: str) -> None:
+	"""Background worker that backs up the site, pulls fast-forward updates, migrates, and builds."""
+	doc = frappe.get_doc("App Installer", app_doc_name)
+	log_sections: List[str] = []
+
+	try:
+		validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch)
+
+		bench_dir = get_bench_path()
+		site = getattr(frappe.local, "site", None)
+		if not site:
+			raise RuntimeError("Current Frappe site could not be determined.")
+
+		bench_cmd = _resolve_bench_executable(bench_dir)
+		app_path = os.path.join(bench_dir, "apps", doc.app_name)
+		if not os.path.isdir(app_path):
+			raise RuntimeError("App directory does not exist: {0}".format(app_path))
+
+		steps = [
+			("Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir),
+			("Fetch Updates", ["git", "fetch", "origin", doc.branch], app_path),
+			("Pull Fast-Forward", ["git", "pull", "--ff-only", "origin", doc.branch], app_path),
+			("Run Site Migrate", [bench_cmd, "--site", site, "migrate"], bench_dir),
+			("Build App Assets", [bench_cmd, "build", "--app", doc.app_name], bench_dir),
+			("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir),
+		]
+
+		for title, cmd_list, step_cwd in steps:
+			if not _execute_logged_step(
+				doc,
+				log_sections,
+				title,
+				cmd_list,
+				step_cwd,
+				fail_field="update_status",
+				fail_value="Unknown",
+			):
+				return
+
+		installed_ver = _read_installed_version(bench_dir, doc.app_name)
+		doc.db_set("installed_version", installed_ver)
+		doc.db_set("available_version", installed_ver)
+		doc.db_set("commits_behind", 0)
+		doc.db_set("update_status", "Up to Date")
+		doc.db_set("last_checked", _now_timestamp())
+		frappe.db.commit()
+
+	except Exception as exc:
+		log_sections.append("=== Error ===\n{0}".format(exc))
+		doc.db_set("log", "\n\n".join(log_sections))
+		doc.db_set("update_status", "Unknown")
+		frappe.db.commit()
+
+
+def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 0) -> None:
+	"""Background worker that backs up the site and uninstalls a non-core app."""
+	doc = frappe.get_doc("App Installer", app_doc_name)
+	log_sections: List[str] = []
+
+	try:
+		if is_protected_core_app(doc.app_name):
+			raise RuntimeError("Cannot uninstall protected core app '{0}'.".format(doc.app_name))
+		if not APP_NAME_PATTERN.match(doc.app_name or ""):
+			raise ValueError("Invalid App Name: {0}".format(doc.app_name))
+
+		bench_dir = get_bench_path()
+		site = getattr(frappe.local, "site", None)
+		if not site:
+			raise RuntimeError("Current Frappe site could not be determined.")
+
+		bench_cmd = _resolve_bench_executable(bench_dir)
+		steps = [
+			("Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir),
+			("Uninstall App from Site", [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"], bench_dir),
+		]
+		if int(remove_from_bench or 0):
+			steps.append(("Remove App from Bench", [bench_cmd, "remove-app", doc.app_name], bench_dir))
+		steps.append(("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir))
+
+		for title, cmd_list, step_cwd in steps:
+			if not _execute_logged_step(doc, log_sections, title, cmd_list, step_cwd):
+				return
+
+		doc.db_set("status", "Not Installed")
+		doc.db_set("installed_version", "")
+		doc.db_set("available_version", "")
+		doc.db_set("update_status", "Unknown")
+		doc.db_set("commits_behind", 0)
+		doc.db_set("last_checked", None)
+		doc.db_set("latest_commit_summary", "")
+		frappe.db.commit()
+
+	except Exception as exc:
+		log_sections.append("=== Error ===\n{0}".format(exc))
 		doc.db_set("log", "\n\n".join(log_sections))
 		doc.db_set("status", "Failed")
 		frappe.db.commit()

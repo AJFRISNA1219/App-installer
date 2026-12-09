@@ -16,6 +16,7 @@ except ImportError:
 def _install_local_stubs():
 	"""Install lightweight Frappe stubs when running tests outside a bench."""
 	docs_db = {}
+	notifications_db = []
 
 	class ValidationError(Exception):
 		pass
@@ -28,16 +29,47 @@ def _install_local_stubs():
 	frappe._ = lambda s: s
 	frappe.ValidationError = ValidationError
 	frappe.PermissionError = PermissionError
-	frappe.local = types.SimpleNamespace(site="erp.localhost")
+	frappe.local = types.SimpleNamespace(
+		site="erp.localhost",
+		notifications=notifications_db,
+		system_manager_users=["Administrator", "manager@example.com"],
+		modules={},
+	)
 	frappe.session = types.SimpleNamespace(user="Administrator")
 	frappe.throw = lambda msg, exc=ValidationError: (_ for _ in ()).throw(exc(msg))
 	frappe.whitelist = lambda *a, **kw: (lambda fn: fn)
 	frappe.get_roles = lambda user=None: getattr(frappe.local, "user_roles", ["System Manager"])
 	frappe.get_installed_apps = lambda: getattr(frappe.local, "installed_apps", ["frappe", "erpnext"])
+	frappe.get_module = lambda name: frappe.local.modules[name]
 	frappe.enqueue = MagicMock()
+
+	def _db_exists(dt, name=None):
+		if dt == "App Installer":
+			return name in docs_db
+		if dt == "DocType" and name in ("App Installer", "Notification Log"):
+			return True
+		if dt == "Role":
+			return True
+		return False
+
+	def _get_all(doctype, filters=None, pluck=None, **kwargs):
+		filters = filters or {}
+		if doctype == "App Installer":
+			rows = []
+			for doc in docs_db.values():
+				if all(getattr(doc, k, None) == v for k, v in filters.items()):
+					rows.append(doc.name if pluck == "name" else doc)
+			return rows
+		if doctype == "Has Role":
+			return list(getattr(frappe.local, "system_manager_users", []))
+		if doctype == "User":
+			return list(getattr(frappe.local, "system_manager_users", []))
+		return []
+
+	frappe.get_all = _get_all
 	frappe.db = types.SimpleNamespace(
 		commit=MagicMock(),
-		exists=lambda dt, name=None: name in docs_db if dt == "App Installer" else False,
+		exists=_db_exists,
 	)
 
 	def only_for(roles):
@@ -71,6 +103,14 @@ def _install_local_stubs():
 
 	def _get_doc(dt, name=None):
 		if isinstance(dt, dict):
+			doctype = dt.get("doctype")
+			if doctype == "Notification Log":
+				class NotificationDoc(Document):
+					def insert(self, ignore_permissions=False):
+						notifications_db.append(self)
+						return self
+
+				return NotificationDoc(**dt)
 			return AppInstaller(**dt)
 		return docs_db[name]
 
@@ -78,6 +118,7 @@ def _install_local_stubs():
 
 	utils_mod = types.ModuleType("frappe.utils")
 	utils_mod.get_bench_path = lambda: "/tmp/frappe-bench"
+	utils_mod.now_datetime = lambda: "2026-12-09 10:15:00"
 	frappe.utils = utils_mod
 
 	model_mod = types.ModuleType("frappe.model")
@@ -102,16 +143,27 @@ else:
 
 import frappe
 from app_installer.app_installer.doctype.app_installer.app_installer import (
+	PROTECTED_CORE_APPS,
 	AppInstaller,
 	_ensure_app_in_apps_txt,
+	_extract_version_from_source,
 	_get_dependency_branch,
+	_read_installed_version,
 	_read_required_apps,
 	_run_install_job,
+	_run_uninstall_job,
+	_run_update_job,
 	add_new_app,
+	check_updates,
 	derive_app_name_from_repo,
 	enqueue_install,
+	enqueue_uninstall,
+	enqueue_update,
 	grant_app_access,
+	is_protected_core_app,
 	parse_grant_roles,
+	scheduled_check_updates,
+	sync_installed_apps,
 	validate_app_installer_inputs,
 )
 from app_installer.permissions import has_app_permission
@@ -121,6 +173,8 @@ class TestAppInstaller(unittest.TestCase):
 	def setUp(self):
 		if not HAS_REAL_FRAPPE:
 			_DOCS_DB.clear()
+			frappe.local.notifications.clear()
+			frappe.local.modules.clear()
 			frappe.local.user_roles = ["System Manager"]
 			frappe.local.installed_apps = ["frappe", "erpnext"]
 			frappe.enqueue.reset_mock()
@@ -462,6 +516,252 @@ class TestAppInstaller(unittest.TestCase):
 		access_res = grant_app_access("worksight_hrms", roles="System Manager, HR User")
 		self.assertEqual(access_res["roles"], ["System Manager", "HR User"])
 		self.assertIn("Configure App Access", _DOCS_DB["worksight_hrms"].log)
+
+	def test_version_extraction_and_sync_installed_apps(self):
+		self.assertEqual(_extract_version_from_source('__version__ = "1.2.3"\n'), "1.2.3")
+		self.assertEqual(_extract_version_from_source("__version__: str = '0.4.0'\n"), "0.4.0")
+
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			init_dir = os.path.join(tmpdir, "apps", "sl_bank_reconciliation", "sl_bank_reconciliation")
+			os.makedirs(init_dir, exist_ok=True)
+			with open(os.path.join(init_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "1.0.5"\n')
+
+			self.assertEqual(_read_installed_version(tmpdir, "sl_bank_reconciliation"), "1.0.5")
+
+			frappe.local.modules["erpnext"] = types.SimpleNamespace(__version__="16.54.0")
+			self.assertEqual(_read_installed_version(tmpdir, "erpnext"), "16.54.0")
+
+			os.makedirs(os.path.join(tmpdir, "apps", "sl_bank_reconciliation", ".git"), exist_ok=True)
+			frappe.local.installed_apps = ["erpnext", "sl_bank_reconciliation"]
+
+			def fake_git(cmd, **kwargs):
+				if cmd[:3] == ["git", "config", "--get"]:
+					return subprocess.CompletedProcess(
+						args=cmd, returncode=0, stdout="git@github.com:JeeshanAakila/erpnext_master.git\n", stderr=""
+					)
+				if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="main\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git),
+			):
+				res = sync_installed_apps()
+
+			self.assertEqual(sorted(res["created"]), ["erpnext", "sl_bank_reconciliation"])
+			self.assertEqual(_DOCS_DB["sl_bank_reconciliation"].installed_version, "1.0.5")
+			self.assertEqual(
+				_DOCS_DB["sl_bank_reconciliation"].repo_link,
+				"https://github.com/JeeshanAakila/erpnext_master.git",
+			)
+			self.assertEqual(_DOCS_DB["erpnext"].installed_version, "16.54.0")
+
+			# Second sync updates existing docs
+			with open(os.path.join(init_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "1.0.6"\n')
+			with patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir):
+				res2 = sync_installed_apps()
+			self.assertEqual(sorted(res2["updated"]), ["erpnext", "sl_bank_reconciliation"])
+			self.assertEqual(_DOCS_DB["sl_bank_reconciliation"].installed_version, "1.0.6")
+
+	def test_check_updates_and_hourly_scheduler_notification(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		import app_installer.hooks as hooks_mod
+
+		self.assertIn(
+			"app_installer.app_installer.doctype.app_installer.app_installer.scheduled_check_updates",
+			hooks_mod.scheduler_events["hourly"],
+		)
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			init_dir = os.path.join(tmpdir, "apps", "sl_bank_reconciliation", "sl_bank_reconciliation")
+			os.makedirs(init_dir, exist_ok=True)
+			with open(os.path.join(init_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "0.1.0"\n')
+
+			doc = AppInstaller(
+				name="sl_bank_reconciliation",
+				app_name="sl_bank_reconciliation",
+				repo_link="https://github.com/JeeshanAakila/erpnext_master.git",
+				branch="main",
+				status="Installed",
+				update_status="Unknown",
+			)
+			doc.save()
+
+			def fake_git_with_update(cmd, **kwargs):
+				if cmd[:2] == ["git", "fetch"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+				if cmd[:2] == ["git", "show"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='__version__ = "0.2.0"\n', stderr="")
+				if cmd[:3] == ["git", "rev-list", "--count"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="3\n", stderr="")
+				if cmd[:2] == ["git", "log"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="4081d8f fix routes\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git_with_update),
+			):
+				sched = scheduled_check_updates()
+
+			self.assertEqual(sched["checked"], 1)
+			self.assertEqual(sched["notified"], ["sl_bank_reconciliation"])
+			self.assertEqual(doc.update_status, "Update Available")
+			self.assertEqual(doc.installed_version, "0.1.0")
+			self.assertEqual(doc.available_version, "0.2.0")
+			self.assertEqual(doc.commits_behind, 3)
+			self.assertEqual(doc.latest_commit_summary, "4081d8f fix routes")
+			self.assertEqual(len(frappe.local.notifications), 2)
+
+			# Repeating hourly check with unchanged commit does not spam duplicate alerts
+			frappe.local.notifications.clear()
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git_with_update),
+			):
+				sched2 = scheduled_check_updates()
+			self.assertEqual(sched2["notified"], [])
+			self.assertEqual(len(frappe.local.notifications), 0)
+
+			# Up to date case
+			def fake_git_up_to_date(cmd, **kwargs):
+				if cmd[:2] == ["git", "show"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='__version__ = "0.1.0"\n', stderr="")
+				if cmd[:3] == ["git", "rev-list", "--count"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="abc123 init\n", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git_up_to_date),
+			):
+				res = check_updates("sl_bank_reconciliation")
+			self.assertEqual(res["update_status"], "Up to Date")
+			self.assertEqual(doc.commits_behind, 0)
+
+	def test_enqueue_update_and_run_update_job(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			init_dir = os.path.join(tmpdir, "apps", "sl_bank_reconciliation", "sl_bank_reconciliation")
+			os.makedirs(init_dir, exist_ok=True)
+			with open(os.path.join(init_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "0.2.0"\n')
+
+			doc = AppInstaller(
+				name="sl_bank_reconciliation",
+				app_name="sl_bank_reconciliation",
+				repo_link="https://github.com/JeeshanAakila/erpnext_master.git",
+				branch="main",
+				status="Installed",
+				update_status="Update Available",
+				commits_behind=2,
+			)
+			doc.save()
+
+			queued = enqueue_update("sl_bank_reconciliation")
+			self.assertEqual(queued["update_status"], "Updating")
+			frappe.enqueue.assert_called_once()
+
+			# Busy state blocks concurrent update/install/uninstall
+			with self.assertRaises(frappe.ValidationError):
+				enqueue_update("sl_bank_reconciliation")
+			with self.assertRaises(frappe.ValidationError):
+				enqueue_install("sl_bank_reconciliation")
+			with self.assertRaises(frappe.ValidationError):
+				enqueue_uninstall("sl_bank_reconciliation")
+
+			ok_res = subprocess.CompletedProcess(args=["cmd"], returncode=0, stdout="OK\n", stderr="")
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_res) as mock_run,
+			):
+				_run_update_job("sl_bank_reconciliation")
+
+			self.assertEqual(doc.status, "Installed")
+			self.assertEqual(doc.update_status, "Up to Date")
+			self.assertEqual(doc.commits_behind, 0)
+			self.assertEqual(doc.installed_version, "0.2.0")
+			self.assertEqual(doc.available_version, "0.2.0")
+			self.assertEqual(mock_run.call_count, 6)
+			cmds = [c.args[0] for c in mock_run.call_args_list]
+			self.assertIn("backup", cmds[0])
+			self.assertEqual(cmds[1], ["git", "fetch", "origin", "main"])
+			self.assertEqual(cmds[2], ["git", "pull", "--ff-only", "origin", "main"])
+			self.assertIn("migrate", cmds[3])
+			self.assertEqual(cmds[4][-3:], ["build", "--app", "sl_bank_reconciliation"])
+			self.assertIn("clear-cache", cmds[5])
+
+	def test_protected_core_apps_cannot_be_uninstalled_and_uninstall_job(self):
+		self.assertEqual(
+			PROTECTED_CORE_APPS,
+			frozenset({"frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"}),
+		)
+		for core_app in PROTECTED_CORE_APPS:
+			self.assertTrue(is_protected_core_app(core_app))
+		self.assertFalse(is_protected_core_app("sl_bank_reconciliation"))
+
+		if HAS_REAL_FRAPPE:
+			return
+
+		for core_app in PROTECTED_CORE_APPS:
+			doc = AppInstaller(
+				name=core_app,
+				app_name=core_app,
+				repo_link="https://github.com/frappe/{0}.git".format(core_app),
+				branch="main",
+				status="Installed",
+			)
+			doc.save()
+			with self.assertRaises(frappe.ValidationError):
+				enqueue_uninstall(core_app)
+
+		custom_doc = AppInstaller(
+			name="sl_bank_reconciliation",
+			app_name="sl_bank_reconciliation",
+			repo_link="https://github.com/JeeshanAakila/erpnext_master.git",
+			branch="main",
+			status="Installed",
+			installed_version="0.2.0",
+			available_version="0.2.0",
+			update_status="Up to Date",
+			commits_behind=0,
+			last_checked="2026-12-09 10:00:00",
+			latest_commit_summary="4081d8f fix",
+		)
+		custom_doc.save()
+
+		queued = enqueue_uninstall("sl_bank_reconciliation", remove_from_bench=1)
+		self.assertEqual(queued["status"], "Uninstalling")
+		frappe.enqueue.assert_called_once()
+
+		ok_res = subprocess.CompletedProcess(args=["cmd"], returncode=0, stdout="OK\n", stderr="")
+		with patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_res) as mock_run:
+			_run_uninstall_job("sl_bank_reconciliation", remove_from_bench=1)
+
+		self.assertEqual(custom_doc.status, "Not Installed")
+		self.assertEqual(custom_doc.installed_version, "")
+		self.assertEqual(custom_doc.available_version, "")
+		self.assertEqual(custom_doc.update_status, "Unknown")
+		self.assertEqual(custom_doc.commits_behind, 0)
+		self.assertIsNone(custom_doc.last_checked)
+		self.assertEqual(custom_doc.latest_commit_summary, "")
+		cmds = [c.args[0] for c in mock_run.call_args_list]
+		self.assertEqual(len(cmds), 4)
+		self.assertIn("backup", cmds[0])
+		self.assertEqual(cmds[1][-3:], ["uninstall-app", "sl_bank_reconciliation", "--yes"])
+		self.assertEqual(cmds[2][-2:], ["remove-app", "sl_bank_reconciliation"])
+		self.assertIn("clear-cache", cmds[3])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,30 @@
+function is_protected_core_app(app_name) {
+	return ["frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"].includes(
+		(app_name || "").trim()
+	);
+}
+
+function is_app_busy(doc) {
+	if (!doc) {
+		return false;
+	}
+	return (
+		doc.status === "Installing" ||
+		doc.status === "Uninstalling" ||
+		doc.update_status === "Updating"
+	);
+}
+
 function derive_app_name_from_repo(repo_link) {
-	const raw = (repo_link || "").trim().replace(/\/+$/, "");
+	var raw = (repo_link || "").trim().replace(/\/+$/, "");
 	if (!raw || !raw.includes("/")) {
 		return "";
 	}
-	let repo = raw.split("/").pop() || "";
+	var repo = raw.split("/").pop() || "";
 	if (repo.endsWith(".git")) {
 		repo = repo.slice(0, -4);
 	}
-	const normalized = repo.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+	var normalized = repo.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
 	return /^[a-z]/.test(normalized) ? normalized : "";
 }
 
@@ -20,12 +37,12 @@ function stop_install_polling(frm) {
 
 function start_install_polling(frm) {
 	stop_install_polling(frm);
-	if (frm.is_new() || frm.doc.status !== "Installing") {
+	if (frm.is_new() || !is_app_busy(frm.doc)) {
 		return;
 	}
 
 	frm._install_poll_timer = setInterval(() => {
-		if (cur_frm !== frm || frm.doc.status !== "Installing") {
+		if (cur_frm !== frm || !is_app_busy(frm.doc)) {
 			stop_install_polling(frm);
 			return;
 		}
@@ -33,8 +50,16 @@ function start_install_polling(frm) {
 	}, 4000);
 }
 
-function run_enqueue_install(frm, force_retry = 0) {
-	const proceed = () => {
+function save_if_needed_then(frm, fn) {
+	if (frm.is_new() || frm.is_dirty()) {
+		frm.save().then(() => fn());
+	} else {
+		fn();
+	}
+}
+
+function run_enqueue_install(frm, force_retry) {
+	save_if_needed_then(frm, () => {
 		frappe.call({
 			method: "app_installer.app_installer.doctype.app_installer.app_installer.enqueue_install",
 			args: { name: frm.doc.name, force_retry: force_retry ? 1 : 0 },
@@ -48,24 +73,129 @@ function run_enqueue_install(frm, force_retry = 0) {
 				frm.reload_doc();
 			},
 		});
-	};
+	});
+}
 
-	if (frm.is_new() || frm.is_dirty()) {
-		frm.save().then(() => proceed());
-	} else {
-		proceed();
+function run_check_updates(frm) {
+	save_if_needed_then(frm, () => {
+		frappe.call({
+			method: "app_installer.app_installer.doctype.app_installer.app_installer.check_updates",
+			args: { name: frm.doc.name },
+			freeze: true,
+			freeze_message: __("Checking for updates..."),
+			callback(r) {
+				var res = r.message || {};
+				var has_update = res.update_status === "Update Available";
+				frappe.show_alert({
+					message: has_update
+						? __("Update available for {0} ({1} commit(s) behind).", [
+								frm.doc.app_name || frm.doc.name,
+								res.commits_behind || 0,
+						  ])
+						: __("{0} is up to date.", [frm.doc.app_name || frm.doc.name]),
+					indicator: has_update ? "blue" : "green",
+				});
+				frm.reload_doc();
+			},
+		});
+	});
+}
+
+function run_enqueue_update(frm) {
+	if (is_app_busy(frm.doc)) {
+		frappe.msgprint(__("An operation is already in progress for this app."));
+		return;
 	}
+	if (frm.doc.status !== "Installed") {
+		frappe.msgprint(__("App must be Installed before updating."));
+		return;
+	}
+	save_if_needed_then(frm, () => {
+		frappe.call({
+			method: "app_installer.app_installer.doctype.app_installer.app_installer.enqueue_update",
+			args: { name: frm.doc.name },
+			freeze: true,
+			freeze_message: __("Queueing app update..."),
+			callback() {
+				frappe.show_alert({
+					message: __("Update queued for {0}.", [frm.doc.app_name || frm.doc.name]),
+					indicator: "orange",
+				});
+				frm.reload_doc();
+			},
+		});
+	});
+}
+
+function open_uninstall_dialog(frm) {
+	if (is_protected_core_app(frm.doc.app_name)) {
+		frappe.msgprint(__("Protected core app '{0}' cannot be uninstalled.", [frm.doc.app_name]));
+		return;
+	}
+	if (is_app_busy(frm.doc)) {
+		frappe.msgprint(__("An operation is already in progress for this app."));
+		return;
+	}
+	if (frm.doc.status !== "Installed") {
+		frappe.msgprint(__("App is not currently Installed."));
+		return;
+	}
+
+	var d = new frappe.ui.Dialog({
+		title: __("Uninstall {0}", [frm.doc.app_name || frm.doc.name]),
+		fields: [
+			{
+				fieldtype: "HTML",
+				fieldname: "warning_html",
+				options:
+					"<p class='text-danger'>" +
+					__(
+						"This will back up the site and uninstall <strong>{0}</strong> from the active site. Its DocTypes and app tables will be removed from this site.",
+						[frappe.utils.escape_html(frm.doc.app_name || frm.doc.name)]
+					) +
+					"</p>",
+			},
+			{
+				fieldname: "remove_from_bench",
+				fieldtype: "Check",
+				label: __("Also remove app from bench (bench remove-app)"),
+				default: 0,
+			},
+		],
+		primary_action_label: __("Uninstall"),
+		primary_action(values) {
+			d.hide();
+			frappe.call({
+				method: "app_installer.app_installer.doctype.app_installer.app_installer.enqueue_uninstall",
+				args: {
+					name: frm.doc.name,
+					remove_from_bench: values && values.remove_from_bench ? 1 : 0,
+				},
+				freeze: true,
+				freeze_message: __("Queueing app uninstall..."),
+				callback() {
+					frappe.show_alert({
+						message: __("Uninstall queued for {0}.", [frm.doc.app_name || frm.doc.name]),
+						indicator: "orange",
+					});
+					frm.reload_doc();
+				},
+			});
+		},
+	});
+	d.get_primary_btn().removeClass("btn-primary").addClass("btn-danger");
+	d.show();
 }
 
 function run_grant_access(frm) {
-	const proceed = () => {
+	save_if_needed_then(frm, () => {
 		frappe.call({
 			method: "app_installer.app_installer.doctype.app_installer.app_installer.grant_app_access",
 			args: { name: frm.doc.name, roles: frm.doc.grant_roles || "System Manager" },
 			freeze: true,
 			freeze_message: __("Configuring app access..."),
 			callback(r) {
-				const res = r.message || {};
+				var res = r.message || {};
 				frappe.show_alert({
 					message: __("Access updated for {0} ({1}).", [
 						frm.doc.app_name || frm.doc.name,
@@ -76,13 +206,34 @@ function run_grant_access(frm) {
 				frm.reload_doc();
 			},
 		});
-	};
+	});
+}
 
-	if (frm.is_new() || frm.is_dirty()) {
-		frm.save().then(() => proceed());
-	} else {
-		proceed();
+function render_update_headline(frm) {
+	frm.dashboard.clear_headline();
+	if (frm.is_new() || frm.doc.status !== "Installed" || frm.doc.update_status !== "Update Available") {
+		return;
 	}
+	var esc = frappe.utils.escape_html;
+	var version_part = "";
+	if (frm.doc.installed_version || frm.doc.available_version) {
+		version_part =
+			" (" +
+			esc(frm.doc.installed_version || "?") +
+			" &rarr; " +
+			esc(frm.doc.available_version || "?") +
+			")";
+	}
+	var behind_part = frm.doc.commits_behind
+		? " &middot; " + esc(String(frm.doc.commits_behind)) + " commit(s) behind"
+		: "";
+	var summary_part = frm.doc.latest_commit_summary
+		? " &middot; <code>" + esc(frm.doc.latest_commit_summary) + "</code>"
+		: "";
+	frm.dashboard.set_headline_alert(
+		__("Update Available") + version_part + behind_part + summary_part,
+		"blue"
+	);
 }
 
 frappe.ui.form.on("App Installer", {
@@ -92,7 +243,7 @@ frappe.ui.form.on("App Installer", {
 
 	repo_link(frm) {
 		if (frm.is_new() && !frm.doc.app_name && frm.doc.repo_link) {
-			const suggested = derive_app_name_from_repo(frm.doc.repo_link);
+			var suggested = derive_app_name_from_repo(frm.doc.repo_link);
 			if (suggested) {
 				frm.set_value("app_name", suggested);
 			}
@@ -101,16 +252,40 @@ frappe.ui.form.on("App Installer", {
 
 	refresh(frm) {
 		stop_install_polling(frm);
+		render_update_headline(frm);
 
-		if (!frm.is_new() && frm.doc.status !== "Installing") {
-			frm.page.set_primary_action(__("Install"), () => run_enqueue_install(frm, 0));
-			if (frm.doc.status === "Installed") {
-				frm.add_custom_button(__("Add Access"), () => run_grant_access(frm));
-			}
-		} else if (frm.doc.status === "Installing") {
+		var is_core = is_protected_core_app(frm.doc.app_name);
+		frm.toggle_display("uninstall_btn", frm.doc.status === "Installed" && !is_core);
+
+		if (frm.is_new()) {
+			return;
+		}
+
+		if (is_app_busy(frm.doc)) {
 			frm.page.clear_primary_action();
-			frm.add_custom_button(__("Retry Install"), () => run_enqueue_install(frm, 1));
+			if (frm.doc.status === "Installing") {
+				frm.add_custom_button(__("Retry Install"), () => run_enqueue_install(frm, 1));
+			}
 			start_install_polling(frm);
+			return;
+		}
+
+		if (frm.doc.status === "Installed" && frm.doc.update_status === "Update Available") {
+			frm.page.set_primary_action(__("Update"), () => run_enqueue_update(frm));
+		} else {
+			frm.page.set_primary_action(__("Install"), () => run_enqueue_install(frm, 0));
+		}
+
+		if (frm.doc.status === "Installed") {
+			frm.add_custom_button(__("Check Update"), () => run_check_updates(frm));
+			frm.add_custom_button(__("Update"), () => run_enqueue_update(frm));
+			frm.add_custom_button(__("Add Access"), () => run_grant_access(frm));
+			if (!is_core) {
+				var $uninstall_btn = frm.add_custom_button(__("Uninstall"), () =>
+					open_uninstall_dialog(frm)
+				);
+				$uninstall_btn.removeClass("btn-default btn-secondary").addClass("btn-danger");
+			}
 		}
 	},
 
@@ -122,7 +297,19 @@ frappe.ui.form.on("App Installer", {
 			);
 			return;
 		}
+		if (is_app_busy(frm.doc)) {
+			frappe.msgprint(__("An operation is already in progress for this app."));
+			return;
+		}
 		run_enqueue_install(frm, 0);
+	},
+
+	update_btn(frm) {
+		run_enqueue_update(frm);
+	},
+
+	uninstall_btn(frm) {
+		open_uninstall_dialog(frm);
 	},
 
 	grant_access_btn(frm) {

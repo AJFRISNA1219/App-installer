@@ -11,7 +11,15 @@
   "branch",
   "grant_roles",
   "status",
+  "installed_version",
+  "available_version",
+  "update_status",
+  "commits_behind",
+  "last_checked",
+  "latest_commit_summary",
   "install_btn",
+  "update_btn",
+  "uninstall_btn",
   "grant_access_btn",
   "log"
  ],
@@ -53,13 +61,66 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Status",
-   "options": "Not Installed\nInstalling\nInstalled\nFailed",
+   "options": "Not Installed\nInstalling\nInstalled\nUninstalling\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "installed_version",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Installed Version",
+   "read_only": 1
+  },
+  {
+   "fieldname": "available_version",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Available Version",
+   "read_only": 1
+  },
+  {
+   "default": "Unknown",
+   "fieldname": "update_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Update Status",
+   "options": "Unknown\nUp to Date\nUpdate Available\nUpdating",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "commits_behind",
+   "fieldtype": "Int",
+   "label": "Commits Behind",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_checked",
+   "fieldtype": "Datetime",
+   "label": "Last Checked",
+   "read_only": 1
+  },
+  {
+   "fieldname": "latest_commit_summary",
+   "fieldtype": "Small Text",
+   "label": "Latest Commit Summary",
    "read_only": 1
   },
   {
    "fieldname": "install_btn",
    "fieldtype": "Button",
    "label": "Install"
+  },
+  {
+   "fieldname": "update_btn",
+   "fieldtype": "Button",
+   "label": "Update App"
+  },
+  {
+   "depends_on": "eval:doc.status=='Installed'",
+   "fieldname": "uninstall_btn",
+   "fieldtype": "Button",
+   "label": "Uninstall"
   },
   {
    "depends_on": "eval:doc.status === 'Installed'",
@@ -77,7 +138,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-07 13:18:00.000000",
+ "modified": "2026-12-09 10:15:00.000000",
  "modified_by": "Administrator",
  "module": "App Installer",
  "name": "App Installer",
