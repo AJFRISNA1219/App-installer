@@ -82,11 +82,27 @@ function open_add_new_app_dialog(listview) {
 	d.show();
 }
 
+function format_app_display_name(app_name) {
+	var cleaned = (app_name || "")
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase();
+	if (!cleaned) {
+		return "";
+	}
+	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
 frappe.listview_settings["App Installer"] = {
 	hide_name_column: true,
 	add_fields: ["status", "app_name", "installed_version", "available_version", "update_status", "commits_behind"],
 
 	formatters: {
+		app_name(value) {
+			return frappe.utils.escape_html(format_app_display_name(value));
+		},
+
 		available_version(value, df, doc) {
 			var esc = frappe.utils.escape_html;
 			var ver = (value || "").trim();
@@ -104,6 +120,21 @@ frappe.listview_settings["App Installer"] = {
 				: `<span class="text-muted">&mdash;</span>`;
 			return ver_html + badge;
 		},
+	},
+
+	refresh(listview) {
+		if (!listview || !listview.$result) {
+			return;
+		}
+		listview.$result.find(".list-subject a").each(function () {
+			var $link = $(this);
+			var raw_name = $link.attr("data-name") || $link.text();
+			var formatted = format_app_display_name(raw_name);
+			if (formatted) {
+				$link.text(formatted);
+				$link.attr("title", formatted);
+			}
+		});
 	},
 
 	onload(listview) {
