@@ -24,7 +24,7 @@ CORE_APP_REPOS = {
 	"hrms": "https://github.com/frappe/hrms.git",
 	"payments": "https://github.com/frappe/payments.git",
 	"webshop": "https://github.com/frappe/webshop.git",
-	"app_installer": "https://github.com/JeeshanAakila/app_installer.git",
+	"app_installer": "https://github.com/JeeshanAakila/App-installer.git",
 }
 
 
@@ -152,6 +152,21 @@ def _detect_git_repo_and_branch(bench_dir: str, app_name: str) -> tuple:
 			cand = (branch_res.stdout or "").strip()
 			if cand and cand != "HEAD" and ".." not in cand and BRANCH_PATTERN.match(cand):
 				branch = cand
+			elif cand == "HEAD":
+				sym_res = subprocess.run(
+					["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+					cwd=app_path,
+					capture_output=True,
+					text=True,
+					check=False,
+					timeout=15,
+				)
+				if sym_res.returncode == 0:
+					sym = _strip_prefix((sym_res.stdout or "").strip(), "origin/")
+					if sym and ".." not in sym and BRANCH_PATTERN.match(sym):
+						branch = sym
+				elif app_name in ("frappe", "erpnext", "hrms", "payments", "webshop"):
+					branch = _get_frappe_major_branch() or "main"
 
 	if not GITHUB_URL_PATTERN.match(repo_link):
 		repo_link = CORE_APP_REPOS.get(app_name, "")
@@ -499,6 +514,68 @@ def sync_installed_apps() -> Dict[str, object]:
 	}
 
 
+def _resolve_remote_ref(app_path: str, branch: str) -> str:
+	"""Resolve origin/<branch> or fall back to FETCH_HEAD for single-branch or tag clones."""
+	origin_ref = "origin/{0}".format(branch)
+	verify_origin = subprocess.run(
+		["git", "rev-parse", "--verify", origin_ref],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if verify_origin.returncode == 0:
+		return origin_ref
+
+	verify_fetch = subprocess.run(
+		["git", "rev-parse", "--verify", "FETCH_HEAD"],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if verify_fetch.returncode == 0:
+		return "FETCH_HEAD"
+	return origin_ref
+
+
+def _read_remote_version(app_path: str, remote_ref: str, app_name: str) -> str:
+	"""Read remote __version__ from <app>/__init__.py, nested path, or static pyproject.toml."""
+	candidates = [
+		"{0}:{1}/__init__.py".format(remote_ref, app_name),
+		"{0}:{1}/{1}/__init__.py".format(remote_ref, app_name),
+	]
+	for spec in candidates:
+		show_res = subprocess.run(
+			["git", "show", spec],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		if show_res.returncode == 0:
+			ver = _extract_version_from_source(show_res.stdout)
+			if ver:
+				return ver
+
+	pyproject_res = subprocess.run(
+		["git", "show", "{0}:pyproject.toml".format(remote_ref)],
+		cwd=app_path,
+		capture_output=True,
+		text=True,
+		check=False,
+		timeout=15,
+	)
+	if pyproject_res.returncode == 0 and pyproject_res.stdout:
+		match = re.search(r"""^version\s*=\s*['"]([^'"]+)['"]""", pyproject_res.stdout, re.MULTILINE)
+		if match:
+			return match.group(1).strip()
+	return ""
+
+
 def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	"""Fetch remote branch metadata for an installed app and persist update status fields."""
 	app_name = (getattr(doc, "app_name", None) or "").strip()
@@ -517,27 +594,28 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	installed_ver = _read_installed_version(bench_dir, app_name)
 
 	fetch_res = subprocess.run(
-		["git", "fetch", "origin", branch],
+		["git", "fetch", "--no-tags", "origin", branch],
 		cwd=app_path,
 		capture_output=True,
 		text=True,
 		check=False,
-		timeout=30,
+		timeout=90,
 	)
+	if fetch_res.returncode != 0:
+		fetch_res = subprocess.run(
+			["git", "fetch", "origin", branch],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=90,
+		)
 	if fetch_res.returncode != 0:
 		err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
 		raise RuntimeError(err_msg)
 
-	remote_ref = "origin/{0}".format(branch)
-	show_res = subprocess.run(
-		["git", "show", "{0}:{1}/__init__.py".format(remote_ref, app_name)],
-		cwd=app_path,
-		capture_output=True,
-		text=True,
-		check=False,
-		timeout=15,
-	)
-	available_ver = _extract_version_from_source(show_res.stdout) if show_res.returncode == 0 else ""
+	remote_ref = _resolve_remote_ref(app_path, branch)
+	available_ver = _read_remote_version(app_path, remote_ref, app_name)
 
 	rev_res = subprocess.run(
 		["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
@@ -552,6 +630,41 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		count_str = (rev_res.stdout or "").strip()
 		if count_str.isdigit():
 			commits_behind = int(count_str)
+
+	if commits_behind == 0:
+		local_sha = subprocess.run(
+			["git", "rev-parse", "HEAD"],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		remote_sha = subprocess.run(
+			["git", "rev-parse", remote_ref],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		l_hash = (local_sha.stdout or "").strip()
+		r_hash = (remote_sha.stdout or "").strip()
+		if local_sha.returncode == 0 and remote_sha.returncode == 0 and l_hash and r_hash and l_hash != r_hash:
+			# Check whether HEAD already contains remote_ref (e.g. local ahead) before marking behind
+			anc_res = subprocess.run(
+				["git", "merge-base", "--is-ancestor", remote_ref, "HEAD"],
+				cwd=app_path,
+				capture_output=True,
+				text=True,
+				check=False,
+				timeout=15,
+			)
+			if anc_res.returncode != 0:
+				commits_behind = 1
+
+	if not available_ver and commits_behind == 0 and installed_ver:
+		available_ver = installed_ver
 
 	log_res = subprocess.run(
 		["git", "log", "-1", "--format=%h %s", remote_ref],
@@ -738,8 +851,8 @@ def enqueue_update(name: str) -> Dict[str, object]:
 
 
 @frappe.whitelist(methods=["POST"])
-def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object]:
-	"""Queue a long background job to safely uninstall a non-core app from the site/bench."""
+def enqueue_uninstall(name: str, remove_from_bench: int = 1) -> Dict[str, object]:
+	"""Queue a long background job to permanently uninstall a non-core app from site/bench."""
 	_require_app_installer_access("write")
 
 	doc = frappe.get_doc("App Installer", name)
@@ -749,8 +862,8 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object
 	if not APP_NAME_PATTERN.match(doc.app_name or ""):
 		frappe.throw(_("Invalid App Name: {0}").format(doc.app_name))
 	_check_busy_state(doc)
-	if doc.status != "Installed":
-		frappe.throw(_("App {0} is not currently Installed.").format(doc.app_name))
+	if doc.status not in ("Installed", "Failed"):
+		frappe.throw(_("App {0} cannot be uninstalled in state '{1}'.").format(doc.app_name, doc.status))
 
 	doc.status = "Uninstalling"
 	doc.log = "Queued uninstall...\n"
@@ -762,7 +875,7 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object
 		queue="long",
 		timeout=1800,
 		app_doc_name=doc.name,
-		remove_from_bench=1 if int(remove_from_bench or 0) else 0,
+		remove_from_bench=1 if int(remove_from_bench if remove_from_bench is not None else 1) else 0,
 	)
 	return {"name": doc.name, "status": doc.status}
 
@@ -1048,15 +1161,18 @@ def _execute_logged_step(
 	cwd: str,
 	fail_field: str = "status",
 	fail_value: str = "Failed",
+	input_text: Optional[str] = None,
 ) -> bool:
 	"""Run a subprocess command without shell, stream output to doc.log, and mark failure state."""
-	result = subprocess.run(
-		cmd_list,
-		cwd=cwd,
-		capture_output=True,
-		text=True,
-		check=False,
-	)
+	run_kwargs = {
+		"cwd": cwd,
+		"capture_output": True,
+		"text": True,
+		"check": False,
+	}
+	if input_text is not None:
+		run_kwargs["input"] = input_text
+	result = subprocess.run(cmd_list, **run_kwargs)
 	log_sections.append(_format_step_output(title, cmd_list, result))
 	doc.db_set("log", "\n\n".join(log_sections))
 	frappe.db.commit()
@@ -1121,8 +1237,8 @@ def _run_update_job(app_doc_name: str) -> None:
 		frappe.db.commit()
 
 
-def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 0) -> None:
-	"""Background worker that backs up the site and uninstalls a non-core app."""
+def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
+	"""Background worker that backs up, uninstalls from site, removes from bench, and deletes record."""
 	doc = frappe.get_doc("App Installer", app_doc_name)
 	log_sections: List[str] = []
 
@@ -1138,25 +1254,74 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 0) -> None:
 			raise RuntimeError("Current Frappe site could not be determined.")
 
 		bench_cmd = _resolve_bench_executable(bench_dir)
-		steps = [
-			("Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir),
-			("Uninstall App from Site", [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"], bench_dir),
-		]
-		if int(remove_from_bench or 0):
-			steps.append(("Remove App from Bench", [bench_cmd, "remove-app", doc.app_name], bench_dir))
-		steps.append(("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir))
+		installed_apps = set(frappe.get_installed_apps() or [])
+		app_path = os.path.join(bench_dir, "apps", doc.app_name)
 
-		for title, cmd_list, step_cwd in steps:
-			if not _execute_logged_step(doc, log_sections, title, cmd_list, step_cwd):
+		if not _execute_logged_step(
+			doc, log_sections, "Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir
+		):
+			return
+
+		if doc.app_name in installed_apps:
+			uninstall_cmd = [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"]
+			uninstall_res = subprocess.run(
+				uninstall_cmd,
+				cwd=bench_dir,
+				capture_output=True,
+				text=True,
+				check=False,
+			)
+			if uninstall_res.returncode != 0:
+				force_cmd = uninstall_cmd + ["--force"]
+				force_res = subprocess.run(
+					force_cmd,
+					cwd=bench_dir,
+					capture_output=True,
+					text=True,
+					check=False,
+				)
+				if force_res.returncode == 0 or "--force" not in (force_res.stderr or ""):
+					uninstall_cmd = force_cmd
+					uninstall_res = force_res
+
+			log_sections.append(_format_step_output("Uninstall App from Site", uninstall_cmd, uninstall_res))
+			doc.db_set("log", "\n\n".join(log_sections))
+			frappe.db.commit()
+			if uninstall_res.returncode != 0:
+				doc.db_set("status", "Failed")
+				frappe.db.commit()
 				return
+		else:
+			log_sections.append("=== Uninstall App from Site ===\nSkipped (not installed on site).")
+			doc.db_set("log", "\n\n".join(log_sections))
+			frappe.db.commit()
 
-		doc.db_set("status", "Not Installed")
-		doc.db_set("installed_version", "")
-		doc.db_set("available_version", "")
-		doc.db_set("update_status", "Unknown")
-		doc.db_set("commits_behind", 0)
-		doc.db_set("last_checked", None)
-		doc.db_set("latest_commit_summary", "")
+		if int(remove_from_bench if remove_from_bench is not None else 1):
+			if os.path.isdir(app_path):
+				rm_cmd = [bench_cmd, "remove-app", doc.app_name]
+				rm_res = subprocess.run(
+					rm_cmd,
+					cwd=bench_dir,
+					capture_output=True,
+					text=True,
+					check=False,
+					input="y\n",
+				)
+				log_sections.append(_format_step_output("Remove App from Bench", rm_cmd, rm_res))
+				doc.db_set("log", "\n\n".join(log_sections))
+				frappe.db.commit()
+			else:
+				log_sections.append("=== Remove App from Bench ===\nSkipped (app directory not present).")
+				doc.db_set("log", "\n\n".join(log_sections))
+				frappe.db.commit()
+
+		if not _execute_logged_step(
+			doc, log_sections, "Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir
+		):
+			return
+
+		if hasattr(frappe, "delete_doc"):
+			frappe.delete_doc("App Installer", doc.name, ignore_permissions=True)
 		frappe.db.commit()
 
 	except Exception as exc:

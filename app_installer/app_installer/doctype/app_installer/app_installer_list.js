@@ -82,26 +82,60 @@ function open_add_new_app_dialog(listview) {
 	d.show();
 }
 
-function queue_row_action(doc, method, freeze_message, alert_template) {
-	frappe.call({
-		method: method,
-		args: { name: doc.name },
-		freeze: true,
-		freeze_message: freeze_message,
-		callback() {
-			frappe.show_alert({
-				message: __(alert_template, [doc.app_name || doc.name]),
-				indicator: "orange",
-			});
-			if (cur_list) {
-				cur_list.refresh();
-			}
-		},
-	});
+function format_app_display_name(app_name) {
+	var cleaned = (app_name || "")
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase();
+	if (!cleaned) {
+		return "";
+	}
+	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
 frappe.listview_settings["App Installer"] = {
-	add_fields: ["status", "installed_version", "available_version", "update_status", "commits_behind"],
+	hide_name_column: true,
+	add_fields: ["status", "app_name", "installed_version", "available_version", "update_status", "commits_behind"],
+
+	formatters: {
+		app_name(value) {
+			return frappe.utils.escape_html(format_app_display_name(value));
+		},
+
+		available_version(value, df, doc) {
+			var esc = frappe.utils.escape_html;
+			var ver = (value || "").trim();
+			var update_status = (doc && doc.update_status) || "Unknown";
+			var color_map = {
+				"Update Available": "blue",
+				"Up to Date": "green",
+				Updating: "orange",
+				Unknown: "gray",
+			};
+			var color = color_map[update_status] || "gray";
+			var badge = `<span class="indicator-pill ${color}" style="margin-left: 6px;">${esc(__(update_status))}</span>`;
+			var ver_html = ver
+				? `<span>${esc(ver)}</span>`
+				: `<span class="text-muted">&mdash;</span>`;
+			return ver_html + badge;
+		},
+	},
+
+	refresh(listview) {
+		if (!listview || !listview.$result) {
+			return;
+		}
+		listview.$result.find(".list-subject a").each(function () {
+			var $link = $(this);
+			var raw_name = $link.attr("data-name") || $link.text();
+			var formatted = format_app_display_name(raw_name);
+			if (formatted) {
+				$link.text(formatted);
+				$link.attr("title", formatted);
+			}
+		});
+	},
 
 	onload(listview) {
 		listview.page.add_inner_button(__("Add New App"), () => open_add_new_app_dialog(listview));
@@ -114,10 +148,28 @@ frappe.listview_settings["App Installer"] = {
 					var res = r.message || {};
 					var updates = (res.updates_available || []).length;
 					var checked = (res.checked || []).length;
+					var errors = res.errors || [];
 					frappe.show_alert({
 						message: __("Checked {0} app(s): {1} update(s) available.", [checked, updates]),
-						indicator: updates ? "blue" : "green",
+						indicator: errors.length ? "orange" : updates ? "blue" : "green",
 					});
+					if (errors.length) {
+						var err_lines = errors
+							.map(
+								(e) =>
+									"<li><strong>" +
+									frappe.utils.escape_html(e.name || "") +
+									":</strong> " +
+									frappe.utils.escape_html(e.error || "") +
+									"</li>"
+							)
+							.join("");
+						frappe.msgprint({
+							title: __("Some Update Checks Failed"),
+							indicator: "orange",
+							message: "<ul>" + err_lines + "</ul>",
+						});
+					}
 					listview.refresh();
 				},
 			});
@@ -162,44 +214,5 @@ frappe.listview_settings["App Installer"] = {
 		};
 		var status = doc.status || "Not Installed";
 		return [__(status), color_map[status] || "gray", `status,=,${status}`];
-	},
-
-	button: {
-		show(doc) {
-			return (
-				doc.status !== "Installing" &&
-				doc.status !== "Uninstalling" &&
-				doc.update_status !== "Updating"
-			);
-		},
-		get_label(doc) {
-			if (doc && doc.status === "Installed" && doc.update_status === "Update Available") {
-				return __("Update");
-			}
-			return __("Install");
-		},
-		get_description(doc) {
-			if (doc && doc.status === "Installed" && doc.update_status === "Update Available") {
-				return __("Update {0}", [doc.app_name || doc.name]);
-			}
-			return __("Install {0}", [doc.app_name || doc.name]);
-		},
-		action(doc) {
-			if (doc.status === "Installed" && doc.update_status === "Update Available") {
-				queue_row_action(
-					doc,
-					"app_installer.app_installer.doctype.app_installer.app_installer.enqueue_update",
-					__("Queueing app update..."),
-					"Update queued for {0}."
-				);
-				return;
-			}
-			queue_row_action(
-				doc,
-				"app_installer.app_installer.doctype.app_installer.app_installer.enqueue_install",
-				__("Queueing app installation..."),
-				"Installation queued for {0}."
-			);
-		},
 	},
 };
