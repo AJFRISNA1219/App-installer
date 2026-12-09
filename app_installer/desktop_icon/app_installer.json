@@ -10,7 +10,7 @@
  "label": "App Installer",
  "link_to": "App Installer",
  "link_type": "Workspace Sidebar",
- "modified": "2026-12-04 16:30:00.000000",
+ "modified": "2026-12-07 13:18:00.000000",
  "modified_by": "Administrator",
  "name": "App Installer",
  "owner": "Administrator",
@@ -20,5 +20,6 @@
    "role": "System Manager"
   }
  ],
+ "sidebar": "App Installer",
  "standard": 1
 }

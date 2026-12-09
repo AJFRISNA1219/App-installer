@@ -6,28 +6,39 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
-  "app_name",
   "repo_link",
+  "app_name",
   "branch",
+  "grant_roles",
   "status",
+  "installed_version",
+  "available_version",
+  "update_status",
+  "commits_behind",
+  "last_checked",
+  "latest_commit_summary",
   "install_btn",
+  "update_btn",
+  "uninstall_btn",
+  "grant_access_btn",
   "log"
  ],
  "fields": [
-  {
-   "fieldname": "app_name",
-   "fieldtype": "Data",
-   "in_list_view": 1,
-   "label": "App Name",
-   "reqd": 1,
-   "unique": 1
-  },
   {
    "fieldname": "repo_link",
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "GitHub Repository Link",
    "reqd": 1
+  },
+  {
+   "description": "Lowercase Python module name (auto-filled from repository link if blank)",
+   "fieldname": "app_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "App Name",
+   "reqd": 1,
+   "unique": 1
   },
   {
    "default": "main",
@@ -38,18 +49,84 @@
    "reqd": 1
   },
   {
+   "default": "System Manager",
+   "description": "Comma-separated roles to grant Desk & module access after install (e.g. System Manager, HR Manager)",
+   "fieldname": "grant_roles",
+   "fieldtype": "Small Text",
+   "label": "Grant Access to Roles"
+  },
+  {
    "default": "Not Installed",
    "fieldname": "status",
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Status",
-   "options": "Not Installed\nInstalling\nInstalled\nFailed",
+   "options": "Not Installed\nInstalling\nInstalled\nUninstalling\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "installed_version",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Installed Version",
+   "read_only": 1
+  },
+  {
+   "fieldname": "available_version",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Available Version",
+   "read_only": 1
+  },
+  {
+   "default": "Unknown",
+   "fieldname": "update_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Update Status",
+   "options": "Unknown\nUp to Date\nUpdate Available\nUpdating",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "commits_behind",
+   "fieldtype": "Int",
+   "label": "Commits Behind",
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_checked",
+   "fieldtype": "Datetime",
+   "label": "Last Checked",
+   "read_only": 1
+  },
+  {
+   "fieldname": "latest_commit_summary",
+   "fieldtype": "Small Text",
+   "label": "Latest Commit Summary",
    "read_only": 1
   },
   {
    "fieldname": "install_btn",
    "fieldtype": "Button",
    "label": "Install"
+  },
+  {
+   "fieldname": "update_btn",
+   "fieldtype": "Button",
+   "label": "Update App"
+  },
+  {
+   "depends_on": "eval:doc.status=='Installed'",
+   "fieldname": "uninstall_btn",
+   "fieldtype": "Button",
+   "label": "Uninstall"
+  },
+  {
+   "depends_on": "eval:doc.status === 'Installed'",
+   "fieldname": "grant_access_btn",
+   "fieldtype": "Button",
+   "label": "Add Access"
   },
   {
    "fieldname": "log",
@@ -61,7 +138,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-04 16:30:00.000000",
+ "modified": "2026-12-09 10:15:00.000000",
  "modified_by": "Administrator",
  "module": "App Installer",
  "name": "App Installer",
@@ -76,6 +153,7 @@
    "write": 1
   }
  ],
+ "quick_entry": 1,
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": []
