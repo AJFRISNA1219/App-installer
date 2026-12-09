@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -145,6 +146,9 @@ import frappe
 from app_installer.app_installer.doctype.app_installer.app_installer import (
 	PROTECTED_CORE_APPS,
 	AppInstaller,
+	_apply_app_access,
+	_detect_git_remote,
+	_detect_git_repo_and_branch,
 	_ensure_app_in_apps_txt,
 	_extract_version_from_source,
 	_get_dependency_branch,
@@ -762,6 +766,227 @@ class TestAppInstaller(unittest.TestCase):
 		self.assertEqual(cmds[1][-3:], ["uninstall-app", "sl_bank_reconciliation", "--yes"])
 		self.assertEqual(cmds[2][-2:], ["remove-app", "sl_bank_reconciliation"])
 		self.assertIn("clear-cache", cmds[3])
+
+	def test_bench_upstream_remote_detection_for_sync_check_and_update(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			app_path = os.path.join(tmpdir, "apps", "custom_app")
+			pkg_dir = os.path.join(app_path, "custom_app")
+			git_dir = os.path.join(app_path, ".git")
+			os.makedirs(pkg_dir, exist_ok=True)
+			os.makedirs(git_dir, exist_ok=True)
+			with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "1.0.0"\n')
+			with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as fh:
+				fh.write(
+					'[core]\n\trepositoryformatversion = 0\n'
+					'[remote "upstream"]\n'
+					'\turl = https://github.com/example/custom_app.git\n'
+					'\tfetch = +refs/heads/main:refs/remotes/upstream/main\n'
+				)
+
+			self.assertEqual(_detect_git_remote(app_path), "upstream")
+
+			frappe.local.installed_apps = ["custom_app"]
+
+			def fake_git(cmd, **kwargs):
+				if cmd == ["git", "config", "--get", "remote.upstream.url"]:
+					return subprocess.CompletedProcess(
+						args=cmd, returncode=0, stdout="https://github.com/example/custom_app.git\n", stderr=""
+					)
+				if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="main\n", stderr="")
+				if cmd[:2] == ["git", "fetch"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+				if cmd[:2] == ["git", "show"]:
+					return subprocess.CompletedProcess(
+						args=cmd, returncode=0, stdout='__version__ = "1.1.0"\n', stderr=""
+					)
+				if cmd[:3] == ["git", "rev-list", "--count"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="2\n", stderr="")
+				if cmd[:2] == ["git", "log"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="abc1234 feat: v1.1\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git) as mock_run,
+			):
+				sync_res = sync_installed_apps()
+				self.assertEqual(sync_res["created"], ["custom_app"])
+
+				check_res = check_updates("custom_app")
+				self.assertEqual(check_res["update_status"], "Update Available")
+				self.assertEqual(check_res["commits_behind"], 2)
+
+				enqueue_update("custom_app")
+				_run_update_job("custom_app")
+
+			cmds = [c.args[0] for c in mock_run.call_args_list]
+			self.assertIn(["git", "fetch", "upstream", "main"], cmds)
+			self.assertIn(["git", "pull", "--ff-only", "upstream", "main"], cmds)
+			self.assertEqual(_DOCS_DB["custom_app"].update_status, "Up to Date")
+
+	def test_detached_head_core_app_uses_frappe_major_branch(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			git_dir = os.path.join(tmpdir, "apps", "erpnext", ".git")
+			os.makedirs(git_dir, exist_ok=True)
+			with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as fh:
+				fh.write('[remote "upstream"]\n\turl = https://github.com/frappe/erpnext.git\n')
+
+			def fake_git(cmd, **kwargs):
+				if cmd == ["git", "config", "--get", "remote.upstream.url"]:
+					return subprocess.CompletedProcess(
+						args=cmd, returncode=0, stdout="https://github.com/frappe/erpnext.git\n", stderr=""
+					)
+				if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="HEAD\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+
+			with (
+				patch.object(frappe, "__version__", "16.63.1"),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git),
+			):
+				repo, branch = _detect_git_repo_and_branch(tmpdir, "erpnext")
+			self.assertEqual(repo, "https://github.com/frappe/erpnext.git")
+			self.assertEqual(branch, "version-16")
+
+	def test_check_updates_falls_back_to_fetch_head_for_shallow_clones(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			app_path = os.path.join(tmpdir, "apps", "my_app")
+			pkg_dir = os.path.join(app_path, "my_app")
+			git_dir = os.path.join(app_path, ".git")
+			os.makedirs(pkg_dir, exist_ok=True)
+			os.makedirs(git_dir, exist_ok=True)
+			with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "0.1.0"\n')
+			with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as fh:
+				fh.write('[remote "upstream"]\n\turl = https://github.com/org/my_app.git\n')
+
+			doc = AppInstaller(
+				name="my_app",
+				app_name="my_app",
+				repo_link="https://github.com/org/my_app.git",
+				branch="main",
+				status="Installed",
+				update_status="Unknown",
+			)
+			doc.save()
+
+			def fake_git(cmd, **kwargs):
+				if cmd == ["git", "fetch", "upstream", "main"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+				if "upstream/main" in " ".join(cmd):
+					return subprocess.CompletedProcess(args=cmd, returncode=128, stdout="", stderr="unknown revision")
+				if cmd == ["git", "show", "FETCH_HEAD:my_app/__init__.py"]:
+					return subprocess.CompletedProcess(
+						args=cmd, returncode=0, stdout='__version__ = "0.2.0"\n', stderr=""
+					)
+				if cmd == ["git", "rev-list", "--count", "HEAD..FETCH_HEAD"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="1\n", stderr="")
+				if cmd == ["git", "log", "-1", "--format=%h %s", "FETCH_HEAD"]:
+					return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="def5678 release 0.2.0\n", stderr="")
+				return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", side_effect=fake_git),
+			):
+				res = check_updates("my_app")
+
+			self.assertEqual(res["update_status"], "Update Available")
+			self.assertEqual(res["available_version"], "0.2.0")
+			self.assertEqual(res["commits_behind"], 1)
+			self.assertEqual(res["latest_commit_summary"], "def5678 release 0.2.0")
+
+	def test_apply_app_access_tolerates_workspace_save_validation_error(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		class FakeWorkspace:
+			is_hidden = 1
+			roles = [types.SimpleNamespace(role="Administrator")]
+
+			def append(self, field, row):
+				self.roles.append(types.SimpleNamespace(**row))
+
+			def save(self, ignore_permissions=False):
+				raise frappe.ValidationError("You need to be Workspace Manager to edit this document")
+
+		class FakeDesktopIcon:
+			hidden = 1
+			icon_type = "Link"
+			roles = [types.SimpleNamespace(role="Administrator")]
+			saved = False
+
+			def append(self, field, row):
+				self.roles.append(types.SimpleNamespace(**row))
+
+			def save(self, ignore_permissions=False):
+				self.saved = True
+
+		fake_ws = FakeWorkspace()
+		fake_icon = FakeDesktopIcon()
+
+		def fake_exists(dt, name=None):
+			return dt in ("Role", "DocType")
+
+		def fake_get_all(dt, filters=None, pluck=None, **kwargs):
+			if dt == "Module Def":
+				return ["Custom Mod"]
+			if dt == "Has Role":
+				return ["manager@example.com"]
+			if dt == "Block Module":
+				return [{"name": "BM-1", "parent": "manager@example.com"}]
+			if dt == "Workspace":
+				return ["Custom WS"]
+			if dt == "Desktop Icon":
+				return [{"name": "Custom Icon", "app": "custom_app", "icon_type": "Link"}]
+			return []
+
+		def fake_get_doc(dt, name=None):
+			if dt == "Workspace":
+				return fake_ws
+			if dt == "Desktop Icon":
+				return fake_icon
+			return _DOCS_DB[name]
+
+		with (
+			patch.object(frappe.db, "exists", side_effect=fake_exists),
+			patch.object(frappe.db, "delete", create=True) as mock_delete,
+			patch.object(frappe, "get_all", side_effect=fake_get_all),
+			patch.object(frappe, "get_doc", side_effect=fake_get_doc),
+		):
+			summary = _apply_app_access("custom_app", "System Manager")
+
+		mock_delete.assert_called_once()
+		self.assertEqual(summary["unblocked_users"], 1)
+		self.assertEqual(summary["updated_workspaces"], 0)
+		self.assertEqual(summary["updated_icons"], 1)
+		self.assertTrue(fake_icon.saved)
+
+	def test_sidebar_and_v16_metadata_compatibility(self):
+		pkg_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+		sidebar_path = os.path.join(pkg_dir, "sidebar", "app_installer", "app_installer.json")
+		with open(sidebar_path, encoding="utf-8") as fh:
+			sidebar_data = json.load(fh)
+
+		self.assertEqual(sidebar_data["doctype"], "Sidebar")
+		self.assertNotIn("sequence_id", sidebar_data)
+		items = sidebar_data.get("items") or []
+		self.assertGreaterEqual(len(items), 1)
+		self.assertFalse(any(row.get("link_type") == "Workspace" for row in items))
+		self.assertEqual(items[0].get("item_type"), "DocType")
+		self.assertEqual(items[0].get("link_doctype"), "DocType")
+		self.assertEqual(items[0].get("link_to"), "App Installer")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import configparser
 import datetime
 import importlib
 import os
@@ -24,7 +25,7 @@ CORE_APP_REPOS = {
 	"hrms": "https://github.com/frappe/hrms.git",
 	"payments": "https://github.com/frappe/payments.git",
 	"webshop": "https://github.com/frappe/webshop.git",
-	"app_installer": "https://github.com/JeeshanAakila/app_installer.git",
+	"app_installer": "https://github.com/JeeshanAakila/App-installer.git",
 }
 
 
@@ -123,22 +124,84 @@ def _normalize_github_url(raw_url: str) -> str:
 	return url
 
 
+def _canonical_repo_key(raw_url: str | None) -> str:
+	"""Return normalized lowercase GitHub repo identifier without .git suffix for comparison."""
+	norm = _normalize_github_url(raw_url or "").rstrip("/").lower()
+	if norm.endswith(".git"):
+		norm = norm[:-4]
+	return norm
+
+
+def _read_git_remotes(app_path: str) -> dict[str, str]:
+	"""Read configured git remotes from .git/config without spawning a subprocess."""
+	config_path = os.path.join(app_path, ".git", "config")
+	if not os.path.isfile(config_path):
+		return {}
+
+	remotes: dict[str, str] = {}
+	parser = configparser.RawConfigParser()
+	try:
+		parser.read(config_path, encoding="utf-8")
+	except Exception:
+		return {}
+
+	for section in parser.sections():
+		if section.startswith('remote "') and section.endswith('"'):
+			remote_name = section[len('remote "') : -1].strip()
+			if remote_name and ".." not in remote_name and BRANCH_PATTERN.match(remote_name):
+				url = parser.get(section, "url", fallback="").strip()
+				remotes[remote_name] = url
+	return remotes
+
+
+def _detect_git_remote(app_path: str, repo_link: str | None = None) -> str:
+	"""Return the appropriate git remote name for app_path (handles bench 'upstream' and 'origin')."""
+	remotes = _read_git_remotes(app_path)
+	if not remotes:
+		return "origin"
+
+	target_key = _canonical_repo_key(repo_link)
+	if target_key:
+		for remote_name, remote_url in remotes.items():
+			if _canonical_repo_key(remote_url) == target_key:
+				return remote_name
+
+	if "upstream" in remotes:
+		return "upstream"
+	if "origin" in remotes:
+		return "origin"
+	return next(iter(remotes))
+
+
 def _detect_git_repo_and_branch(bench_dir: str, app_name: str) -> tuple:
 	"""Best-effort detection of (repo_link, branch) from an app's git checkout."""
 	app_path = os.path.join(bench_dir, "apps", app_name)
-	repo_link = ""
 	branch = "main"
+	if app_name in ("frappe", "erpnext", "hrms", "payments", "webshop"):
+		branch = _get_frappe_major_branch() or "main"
+
+	repo_link = ""
 	if os.path.isdir(os.path.join(app_path, ".git")):
-		remote_res = subprocess.run(
-			["git", "config", "--get", "remote.origin.url"],
-			cwd=app_path,
-			capture_output=True,
-			text=True,
-			check=False,
-			timeout=15,
-		)
-		if remote_res.returncode == 0:
-			repo_link = _normalize_github_url(remote_res.stdout)
+		preferred_remote = _detect_git_remote(app_path)
+		candidates = [preferred_remote]
+		for fallback_remote in ("upstream", "origin"):
+			if fallback_remote not in candidates:
+				candidates.append(fallback_remote)
+
+		for remote_name in candidates:
+			remote_res = subprocess.run(
+				["git", "config", "--get", "remote.{0}.url".format(remote_name)],
+				cwd=app_path,
+				capture_output=True,
+				text=True,
+				check=False,
+				timeout=15,
+			)
+			if remote_res.returncode == 0:
+				cand_url = _normalize_github_url(remote_res.stdout)
+				if GITHUB_URL_PATTERN.match(cand_url):
+					repo_link = cand_url
+					break
 
 		branch_res = subprocess.run(
 			["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -296,8 +359,11 @@ def _apply_app_access(app_name: str, grant_roles: str | None = None) -> dict:
 							ws_doc.append("roles", {"role": role})
 							changed = True
 				if changed:
-					ws_doc.save(ignore_permissions=True)
-					summary["updated_workspaces"] += 1
+					try:
+						ws_doc.save(ignore_permissions=True)
+						summary["updated_workspaces"] += 1
+					except Exception:
+						pass
 
 	if frappe.db.exists("DocType", "Desktop Icon"):
 		icons = frappe.get_all("Desktop Icon", filters={"app": app_name}, fields=["name", "app", "icon_type"])
@@ -314,8 +380,11 @@ def _apply_app_access(app_name: str, grant_roles: str | None = None) -> dict:
 						icon_doc.append("roles", {"role": role})
 						changed = True
 			if changed:
-				icon_doc.save(ignore_permissions=True)
-				summary["updated_icons"] += 1
+				try:
+					icon_doc.save(ignore_permissions=True)
+					summary["updated_icons"] += 1
+				except Exception:
+					pass
 
 	if hasattr(frappe, "clear_cache"):
 		frappe.clear_cache()
@@ -516,8 +585,9 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	prev_commit_summary = getattr(doc, "latest_commit_summary", None) or ""
 	installed_ver = _read_installed_version(bench_dir, app_name)
 
+	remote = _detect_git_remote(app_path, getattr(doc, "repo_link", None))
 	fetch_res = subprocess.run(
-		["git", "fetch", "origin", branch],
+		["git", "fetch", remote, branch],
 		cwd=app_path,
 		capture_output=True,
 		text=True,
@@ -528,7 +598,7 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		err_msg = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
 		raise RuntimeError(err_msg)
 
-	remote_ref = "origin/{0}".format(branch)
+	remote_ref = "{0}/{1}".format(remote, branch)
 	show_res = subprocess.run(
 		["git", "show", "{0}:{1}/__init__.py".format(remote_ref, app_name)],
 		cwd=app_path,
@@ -537,7 +607,6 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		check=False,
 		timeout=15,
 	)
-	available_ver = _extract_version_from_source(show_res.stdout) if show_res.returncode == 0 else ""
 
 	rev_res = subprocess.run(
 		["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
@@ -547,6 +616,27 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		check=False,
 		timeout=15,
 	)
+	if rev_res.returncode != 0:
+		# Shallow/single-branch clones (e.g. bench get-app) update FETCH_HEAD even if refs/remotes/<remote>/<branch> is absent.
+		remote_ref = "FETCH_HEAD"
+		show_res = subprocess.run(
+			["git", "show", "{0}:{1}/__init__.py".format(remote_ref, app_name)],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+		rev_res = subprocess.run(
+			["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
+			cwd=app_path,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=15,
+		)
+
+	available_ver = _extract_version_from_source(show_res.stdout) if show_res.returncode == 0 else ""
 	commits_behind = 0
 	if rev_res.returncode == 0:
 		count_str = (rev_res.stdout or "").strip()
@@ -856,13 +946,17 @@ def _ensure_app_in_apps_txt(bench_dir: str, app_name: str) -> bool:
 
 
 def _resolve_bench_executable(bench_dir: str) -> str:
-	"""Locate the bench CLI executable on PATH or inside the bench virtualenv."""
+	"""Locate the bench CLI executable on PATH or inside common bench locations."""
 	which_bench = shutil.which("bench")
 	if which_bench:
 		return which_bench
-	env_bench = os.path.join(bench_dir, "env", "bin", "bench")
-	if os.path.isfile(env_bench):
-		return env_bench
+	for candidate in (
+		os.path.join(bench_dir, "env", "bin", "bench"),
+		"/usr/local/bin/bench",
+		os.path.expanduser("~/.local/bin/bench"),
+	):
+		if os.path.isfile(candidate):
+			return candidate
 	return "bench"
 
 
@@ -1085,10 +1179,11 @@ def _run_update_job(app_doc_name: str) -> None:
 		if not os.path.isdir(app_path):
 			raise RuntimeError("App directory does not exist: {0}".format(app_path))
 
+		remote = _detect_git_remote(app_path, getattr(doc, "repo_link", None))
 		steps = [
 			("Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir),
-			("Fetch Updates", ["git", "fetch", "origin", doc.branch], app_path),
-			("Pull Fast-Forward", ["git", "pull", "--ff-only", "origin", doc.branch], app_path),
+			("Fetch Updates", ["git", "fetch", remote, doc.branch], app_path),
+			("Pull Fast-Forward", ["git", "pull", "--ff-only", remote, doc.branch], app_path),
 			("Run Site Migrate", [bench_cmd, "--site", site, "migrate"], bench_dir),
 			("Build App Assets", [bench_cmd, "build", "--app", doc.app_name], bench_dir),
 			("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir),

@@ -270,15 +270,14 @@ frappe.ui.form.on("App Installer", {
 			return;
 		}
 
-		if (frm.doc.status === "Installed" && frm.doc.update_status === "Update Available") {
-			frm.page.set_primary_action(__("Update"), () => run_enqueue_update(frm));
-		} else {
-			frm.page.set_primary_action(__("Install"), () => run_enqueue_install(frm, 0));
-		}
-
 		if (frm.doc.status === "Installed") {
-			frm.add_custom_button(__("Check Update"), () => run_check_updates(frm));
-			frm.add_custom_button(__("Update"), () => run_enqueue_update(frm));
+			if (frm.doc.update_status === "Update Available") {
+				frm.page.set_primary_action(__("Update"), () => run_enqueue_update(frm));
+				frm.add_custom_button(__("Check Update"), () => run_check_updates(frm));
+			} else {
+				frm.page.set_primary_action(__("Check Update"), () => run_check_updates(frm));
+				frm.add_custom_button(__("Update"), () => run_enqueue_update(frm));
+			}
 			frm.add_custom_button(__("Add Access"), () => run_grant_access(frm));
 			if (!is_core) {
 				var $uninstall_btn = frm.add_custom_button(__("Uninstall"), () =>
@@ -286,6 +285,8 @@ frappe.ui.form.on("App Installer", {
 				);
 				$uninstall_btn.removeClass("btn-default btn-secondary").addClass("btn-danger");
 			}
+		} else {
+			frm.page.set_primary_action(__("Install"), () => run_enqueue_install(frm, 0));
 		}
 	},
 
