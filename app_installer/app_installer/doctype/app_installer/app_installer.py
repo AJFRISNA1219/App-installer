@@ -1237,8 +1237,107 @@ def _run_update_job(app_doc_name: str) -> None:
 		frappe.db.commit()
 
 
+def _remove_app_from_apps_txt(bench_dir: str, app_name: str) -> bool:
+	"""Remove app_name from sites/apps.txt if present."""
+	apps_txt_path = os.path.join(bench_dir, "sites", "apps.txt")
+	if not os.path.isfile(apps_txt_path):
+		return False
+	with open(apps_txt_path, encoding="utf-8") as fh:
+		existing = [line.strip() for line in fh.read().splitlines() if line.strip()]
+	if app_name not in existing:
+		return False
+	updated = [item for item in existing if item != app_name]
+	with open(apps_txt_path, "w", encoding="utf-8") as fh:
+		fh.write("\n".join(updated) + ("\n" if updated else ""))
+	return True
+
+
+def _force_remove_readonly(func, path, exc_info):
+	"""Clear read-only attributes (e.g. .git pack files) during shutil.rmtree."""
+	try:
+		os.chmod(path, 0o700)
+		func(path)
+	except Exception:
+		pass
+
+
+def _cleanup_app_bench_files(bench_dir: str, app_name: str) -> List[str]:
+	"""Ensure pip package, apps.txt entry, and apps/<app_name> folder are removed."""
+	notes: List[str] = []
+	if _remove_app_from_apps_txt(bench_dir, app_name):
+		notes.append("Removed '{0}' from sites/apps.txt.".format(app_name))
+
+	pip_bin = os.path.join(bench_dir, "env", "bin", "pip")
+	if os.path.isfile(pip_bin):
+		pip_res = subprocess.run(
+			[pip_bin, "uninstall", "-y", app_name],
+			cwd=bench_dir,
+			capture_output=True,
+			text=True,
+			check=False,
+		)
+		if pip_res.returncode == 0:
+			notes.append("Uninstalled Python package '{0}'.".format(app_name))
+
+	app_path = os.path.join(bench_dir, "apps", app_name)
+	if os.path.isdir(app_path):
+		shutil.rmtree(app_path, onerror=_force_remove_readonly)
+		if not os.path.isdir(app_path):
+			notes.append("Deleted folder '{0}'.".format(app_path))
+	return notes
+
+
+def _cleanup_app_site_records(app_name: str, doc_name: str) -> None:
+	"""Clean up leftover site DocType/workspace/module/notification records for an uninstalled app."""
+	if not hasattr(frappe, "db") or not hasattr(frappe.db, "exists") or not hasattr(frappe.db, "delete"):
+		return
+
+	modules: List[str] = []
+	if hasattr(frappe, "get_all") and frappe.db.exists("DocType", "Module Def"):
+		try:
+			modules = list(frappe.get_all("Module Def", filters={"app_name": app_name}, pluck="name") or [])
+		except Exception:
+			modules = []
+
+	if modules:
+		for dt, field in (
+			("Block Module", "module"),
+			("Workspace", "module"),
+			("Workspace Sidebar", "module"),
+			("Sidebar", "module"),
+		):
+			if frappe.db.exists("DocType", dt):
+				try:
+					frappe.db.delete(dt, {field: ["in", modules]})
+				except Exception:
+					pass
+
+	for dt, field in (
+		("Desktop Icon", "app"),
+		("Workspace", "app"),
+		("Workspace Sidebar", "app"),
+		("Sidebar", "app"),
+		("Module Def", "app_name"),
+		("Installed Application", "app_name"),
+	):
+		if frappe.db.exists("DocType", dt):
+			try:
+				frappe.db.delete(dt, {field: app_name})
+			except Exception:
+				pass
+
+	if frappe.db.exists("DocType", "Notification Log"):
+		try:
+			frappe.db.delete(
+				"Notification Log",
+				{"document_type": "App Installer", "document_name": doc_name},
+			)
+		except Exception:
+			pass
+
+
 def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
-	"""Background worker that backs up, uninstalls from site, removes from bench, and deletes record."""
+	"""Background worker that backs up, uninstalls from site, cleans bench/site artifacts, and deletes record."""
 	doc = frappe.get_doc("App Installer", app_doc_name)
 	log_sections: List[str] = []
 
@@ -1288,13 +1387,18 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
 			if uninstall_res.returncode != 0:
-				doc.db_set("status", "Failed")
+				_cleanup_app_site_records(doc.app_name, doc.name)
+				log_sections.append(
+					"=== Fallback Site Cleanup ===\nCleaned remaining site metadata for '{0}'.".format(doc.app_name)
+				)
+				doc.db_set("log", "\n\n".join(log_sections))
 				frappe.db.commit()
-				return
 		else:
 			log_sections.append("=== Uninstall App from Site ===\nSkipped (not installed on site).")
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
+
+		_cleanup_app_site_records(doc.app_name, doc.name)
 
 		if int(remove_from_bench if remove_from_bench is not None else 1):
 			if os.path.isdir(app_path):
@@ -1315,13 +1419,29 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 				doc.db_set("log", "\n\n".join(log_sections))
 				frappe.db.commit()
 
-		if not _execute_logged_step(
-			doc, log_sections, "Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir
-		):
-			return
+			bench_cleanup_notes = _cleanup_app_bench_files(bench_dir, doc.app_name)
+			if bench_cleanup_notes:
+				log_sections.append("=== Bench Files Cleanup ===\n" + "\n".join(bench_cleanup_notes))
+				doc.db_set("log", "\n\n".join(log_sections))
+				frappe.db.commit()
+
+		clear_res = subprocess.run(
+			[bench_cmd, "--site", site, "clear-cache"],
+			cwd=bench_dir,
+			capture_output=True,
+			text=True,
+			check=False,
+		)
+		log_sections.append(_format_step_output("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], clear_res))
+		doc.db_set("log", "\n\n".join(log_sections))
+		if hasattr(frappe, "clear_cache"):
+			frappe.clear_cache()
 
 		if hasattr(frappe, "delete_doc"):
-			frappe.delete_doc("App Installer", doc.name, ignore_permissions=True)
+			try:
+				frappe.delete_doc("App Installer", doc.name, ignore_permissions=True, force=True)
+			except TypeError:
+				frappe.delete_doc("App Installer", doc.name, ignore_permissions=True)
 		frappe.db.commit()
 
 	except Exception as exc:

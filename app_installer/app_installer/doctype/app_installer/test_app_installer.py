@@ -116,7 +116,7 @@ def _install_local_stubs():
 
 	frappe.get_doc = _get_doc
 
-	def _delete_doc(dt, name, ignore_permissions=False):
+	def _delete_doc(dt, name, ignore_permissions=False, force=False):
 		if dt == "App Installer":
 			docs_db.pop(name, None)
 
@@ -818,6 +818,47 @@ class TestAppInstaller(unittest.TestCase):
 			_run_uninstall_job("erpnext_sri_lanka", remove_from_bench=1)
 		self.assertNotIn("erpnext_sri_lanka", _DOCS_DB)
 		self.assertEqual(mock_run3.call_count, 5)
+
+		# Verify _cleanup_app_bench_files removes apps.txt entry and leftover folder cleanly
+		with tempfile.TemporaryDirectory() as tmpdir:
+			sites_dir = os.path.join(tmpdir, "sites")
+			app_dir = os.path.join(tmpdir, "apps", "erpnext_sri_lanka")
+			os.makedirs(sites_dir, exist_ok=True)
+			os.makedirs(app_dir, exist_ok=True)
+			with open(os.path.join(sites_dir, "apps.txt"), "w", encoding="utf-8") as fh:
+				fh.write("frappe\nerpnext\nerpnext_sri_lanka\n")
+			with open(os.path.join(app_dir, "dummy.txt"), "w", encoding="utf-8") as fh:
+				fh.write("x")
+
+			cleanup_doc = AppInstaller(
+				name="erpnext_sri_lanka",
+				app_name="erpnext_sri_lanka",
+				repo_link="https://github.com/sivathees/erpnext_sri_lanka.git",
+				branch="main",
+				status="Failed",
+			)
+			cleanup_doc.save()
+			frappe.local.installed_apps = ["frappe", "erpnext"]
+			enqueue_uninstall("erpnext_sri_lanka")
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch(
+					"app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run",
+					return_value=subprocess.CompletedProcess(args=["cmd"], returncode=1, stdout="", stderr="remove-app err"),
+				) as mock_run4,
+			):
+				# First step (backup) succeeds so rest of cleanup proceeds
+				mock_run4.side_effect = [
+					subprocess.CompletedProcess(args=["backup"], returncode=0, stdout="ok", stderr=""),
+					subprocess.CompletedProcess(args=["remove-app"], returncode=1, stdout="", stderr="busy"),
+					subprocess.CompletedProcess(args=["clear-cache"], returncode=0, stdout="ok", stderr=""),
+				]
+				_run_uninstall_job("erpnext_sri_lanka", remove_from_bench=1)
+
+			self.assertNotIn("erpnext_sri_lanka", _DOCS_DB)
+			self.assertFalse(os.path.isdir(app_dir))
+			with open(os.path.join(sites_dir, "apps.txt"), encoding="utf-8") as fh:
+				self.assertEqual(fh.read(), "frappe\nerpnext\n")
 
 	def test_check_updates_fetch_head_fallback_and_list_view_columns(self):
 		import json
