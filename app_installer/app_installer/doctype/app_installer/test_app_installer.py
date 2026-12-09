@@ -788,6 +788,37 @@ class TestAppInstaller(unittest.TestCase):
 		self.assertNotIn("erpnext_sri_lanka", _DOCS_DB)
 		self.assertEqual(mock_run2.call_count, 2)
 
+		# If uninstall-app succeeds (with --force retry) and remove-app returns non-zero (e.g. another site uses app),
+		# the site uninstall still completes and removes the App Installer record cleanly.
+		partial_doc = AppInstaller(
+			name="erpnext_sri_lanka",
+			app_name="erpnext_sri_lanka",
+			repo_link="https://github.com/sivathees/erpnext_sri_lanka.git",
+			branch="main",
+			status="Failed",
+		)
+		partial_doc.save()
+		frappe.local.installed_apps = ["frappe", "erpnext", "erpnext_sri_lanka"]
+
+		def fake_uninstall_force_and_busy_bench(cmd, **kwargs):
+			if "uninstall-app" in cmd and "--force" not in cmd:
+				return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="needs force")
+			if "remove-app" in cmd:
+				return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="installed on flow-server")
+			return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK\n", stderr="")
+
+		enqueue_uninstall("erpnext_sri_lanka")
+		with (
+			patch(
+				"app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run",
+				side_effect=fake_uninstall_force_and_busy_bench,
+			) as mock_run3,
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.os.path.isdir", return_value=True),
+		):
+			_run_uninstall_job("erpnext_sri_lanka", remove_from_bench=1)
+		self.assertNotIn("erpnext_sri_lanka", _DOCS_DB)
+		self.assertEqual(mock_run3.call_count, 5)
+
 	def test_check_updates_fetch_head_fallback_and_list_view_columns(self):
 		import json
 

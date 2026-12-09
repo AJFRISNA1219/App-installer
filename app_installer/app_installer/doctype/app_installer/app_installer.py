@@ -1263,13 +1263,33 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 			return
 
 		if doc.app_name in installed_apps:
-			if not _execute_logged_step(
-				doc,
-				log_sections,
-				"Uninstall App from Site",
-				[bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"],
-				bench_dir,
-			):
+			uninstall_cmd = [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"]
+			uninstall_res = subprocess.run(
+				uninstall_cmd,
+				cwd=bench_dir,
+				capture_output=True,
+				text=True,
+				check=False,
+			)
+			if uninstall_res.returncode != 0:
+				force_cmd = uninstall_cmd + ["--force"]
+				force_res = subprocess.run(
+					force_cmd,
+					cwd=bench_dir,
+					capture_output=True,
+					text=True,
+					check=False,
+				)
+				if force_res.returncode == 0 or "--force" not in (force_res.stderr or ""):
+					uninstall_cmd = force_cmd
+					uninstall_res = force_res
+
+			log_sections.append(_format_step_output("Uninstall App from Site", uninstall_cmd, uninstall_res))
+			doc.db_set("log", "\n\n".join(log_sections))
+			frappe.db.commit()
+			if uninstall_res.returncode != 0:
+				doc.db_set("status", "Failed")
+				frappe.db.commit()
 				return
 		else:
 			log_sections.append("=== Uninstall App from Site ===\nSkipped (not installed on site).")
@@ -1278,15 +1298,18 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 
 		if int(remove_from_bench if remove_from_bench is not None else 1):
 			if os.path.isdir(app_path):
-				if not _execute_logged_step(
-					doc,
-					log_sections,
-					"Remove App from Bench",
-					[bench_cmd, "remove-app", doc.app_name],
-					bench_dir,
-					input_text="y\n",
-				):
-					return
+				rm_cmd = [bench_cmd, "remove-app", doc.app_name]
+				rm_res = subprocess.run(
+					rm_cmd,
+					cwd=bench_dir,
+					capture_output=True,
+					text=True,
+					check=False,
+					input="y\n",
+				)
+				log_sections.append(_format_step_output("Remove App from Bench", rm_cmd, rm_res))
+				doc.db_set("log", "\n\n".join(log_sections))
+				frappe.db.commit()
 			else:
 				log_sections.append("=== Remove App from Bench ===\nSkipped (app directory not present).")
 				doc.db_set("log", "\n\n".join(log_sections))
