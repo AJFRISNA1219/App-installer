@@ -851,8 +851,8 @@ def enqueue_update(name: str) -> Dict[str, object]:
 
 
 @frappe.whitelist(methods=["POST"])
-def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object]:
-	"""Queue a long background job to safely uninstall a non-core app from the site/bench."""
+def enqueue_uninstall(name: str, remove_from_bench: int = 1) -> Dict[str, object]:
+	"""Queue a long background job to permanently uninstall a non-core app from site/bench."""
 	_require_app_installer_access("write")
 
 	doc = frappe.get_doc("App Installer", name)
@@ -862,8 +862,8 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object
 	if not APP_NAME_PATTERN.match(doc.app_name or ""):
 		frappe.throw(_("Invalid App Name: {0}").format(doc.app_name))
 	_check_busy_state(doc)
-	if doc.status != "Installed":
-		frappe.throw(_("App {0} is not currently Installed.").format(doc.app_name))
+	if doc.status not in ("Installed", "Failed"):
+		frappe.throw(_("App {0} cannot be uninstalled in state '{1}'.").format(doc.app_name, doc.status))
 
 	doc.status = "Uninstalling"
 	doc.log = "Queued uninstall...\n"
@@ -875,7 +875,7 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 0) -> Dict[str, object
 		queue="long",
 		timeout=1800,
 		app_doc_name=doc.name,
-		remove_from_bench=1 if int(remove_from_bench or 0) else 0,
+		remove_from_bench=1 if int(remove_from_bench if remove_from_bench is not None else 1) else 0,
 	)
 	return {"name": doc.name, "status": doc.status}
 
@@ -1161,15 +1161,18 @@ def _execute_logged_step(
 	cwd: str,
 	fail_field: str = "status",
 	fail_value: str = "Failed",
+	input_text: Optional[str] = None,
 ) -> bool:
 	"""Run a subprocess command without shell, stream output to doc.log, and mark failure state."""
-	result = subprocess.run(
-		cmd_list,
-		cwd=cwd,
-		capture_output=True,
-		text=True,
-		check=False,
-	)
+	run_kwargs = {
+		"cwd": cwd,
+		"capture_output": True,
+		"text": True,
+		"check": False,
+	}
+	if input_text is not None:
+		run_kwargs["input"] = input_text
+	result = subprocess.run(cmd_list, **run_kwargs)
 	log_sections.append(_format_step_output(title, cmd_list, result))
 	doc.db_set("log", "\n\n".join(log_sections))
 	frappe.db.commit()
@@ -1234,8 +1237,8 @@ def _run_update_job(app_doc_name: str) -> None:
 		frappe.db.commit()
 
 
-def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 0) -> None:
-	"""Background worker that backs up the site and uninstalls a non-core app."""
+def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
+	"""Background worker that backs up, uninstalls from site, removes from bench, and deletes record."""
 	doc = frappe.get_doc("App Installer", app_doc_name)
 	log_sections: List[str] = []
 
@@ -1251,25 +1254,51 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 0) -> None:
 			raise RuntimeError("Current Frappe site could not be determined.")
 
 		bench_cmd = _resolve_bench_executable(bench_dir)
-		steps = [
-			("Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir),
-			("Uninstall App from Site", [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"], bench_dir),
-		]
-		if int(remove_from_bench or 0):
-			steps.append(("Remove App from Bench", [bench_cmd, "remove-app", doc.app_name], bench_dir))
-		steps.append(("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir))
+		installed_apps = set(frappe.get_installed_apps() or [])
+		app_path = os.path.join(bench_dir, "apps", doc.app_name)
 
-		for title, cmd_list, step_cwd in steps:
-			if not _execute_logged_step(doc, log_sections, title, cmd_list, step_cwd):
+		if not _execute_logged_step(
+			doc, log_sections, "Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir
+		):
+			return
+
+		if doc.app_name in installed_apps:
+			if not _execute_logged_step(
+				doc,
+				log_sections,
+				"Uninstall App from Site",
+				[bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"],
+				bench_dir,
+			):
 				return
+		else:
+			log_sections.append("=== Uninstall App from Site ===\nSkipped (not installed on site).")
+			doc.db_set("log", "\n\n".join(log_sections))
+			frappe.db.commit()
 
-		doc.db_set("status", "Not Installed")
-		doc.db_set("installed_version", "")
-		doc.db_set("available_version", "")
-		doc.db_set("update_status", "Unknown")
-		doc.db_set("commits_behind", 0)
-		doc.db_set("last_checked", None)
-		doc.db_set("latest_commit_summary", "")
+		if int(remove_from_bench if remove_from_bench is not None else 1):
+			if os.path.isdir(app_path):
+				if not _execute_logged_step(
+					doc,
+					log_sections,
+					"Remove App from Bench",
+					[bench_cmd, "remove-app", doc.app_name],
+					bench_dir,
+					input_text="y\n",
+				):
+					return
+			else:
+				log_sections.append("=== Remove App from Bench ===\nSkipped (app directory not present).")
+				doc.db_set("log", "\n\n".join(log_sections))
+				frappe.db.commit()
+
+		if not _execute_logged_step(
+			doc, log_sections, "Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir
+		):
+			return
+
+		if hasattr(frappe, "delete_doc"):
+			frappe.delete_doc("App Installer", doc.name, ignore_permissions=True)
 		frappe.db.commit()
 
 	except Exception as exc:

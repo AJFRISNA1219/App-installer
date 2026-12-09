@@ -116,6 +116,12 @@ def _install_local_stubs():
 
 	frappe.get_doc = _get_doc
 
+	def _delete_doc(dt, name, ignore_permissions=False):
+		if dt == "App Installer":
+			docs_db.pop(name, None)
+
+	frappe.delete_doc = _delete_doc
+
 	utils_mod = types.ModuleType("frappe.utils")
 	utils_mod.get_bench_path = lambda: "/tmp/frappe-bench"
 	utils_mod.now_datetime = lambda: "2026-12-09 10:15:00"
@@ -741,27 +747,46 @@ class TestAppInstaller(unittest.TestCase):
 		)
 		custom_doc.save()
 
+		frappe.local.installed_apps = ["frappe", "erpnext", "sl_bank_reconciliation"]
+
 		queued = enqueue_uninstall("sl_bank_reconciliation", remove_from_bench=1)
 		self.assertEqual(queued["status"], "Uninstalling")
 		frappe.enqueue.assert_called_once()
 
 		ok_res = subprocess.CompletedProcess(args=["cmd"], returncode=0, stdout="OK\n", stderr="")
-		with patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_res) as mock_run:
+		with (
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_res) as mock_run,
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.os.path.isdir", return_value=True),
+		):
 			_run_uninstall_job("sl_bank_reconciliation", remove_from_bench=1)
 
-		self.assertEqual(custom_doc.status, "Not Installed")
-		self.assertEqual(custom_doc.installed_version, "")
-		self.assertEqual(custom_doc.available_version, "")
-		self.assertEqual(custom_doc.update_status, "Unknown")
-		self.assertEqual(custom_doc.commits_behind, 0)
-		self.assertIsNone(custom_doc.last_checked)
-		self.assertEqual(custom_doc.latest_commit_summary, "")
+		self.assertNotIn("sl_bank_reconciliation", _DOCS_DB)
 		cmds = [c.args[0] for c in mock_run.call_args_list]
 		self.assertEqual(len(cmds), 4)
 		self.assertIn("backup", cmds[0])
 		self.assertEqual(cmds[1][-3:], ["uninstall-app", "sl_bank_reconciliation", "--yes"])
 		self.assertEqual(cmds[2][-2:], ["remove-app", "sl_bank_reconciliation"])
+		self.assertEqual(mock_run.call_args_list[2].kwargs.get("input"), "y\n")
 		self.assertIn("clear-cache", cmds[3])
+
+		# Failed entry whose app is already absent from site & bench still cleans up cleanly
+		failed_doc = AppInstaller(
+			name="erpnext_sri_lanka",
+			app_name="erpnext_sri_lanka",
+			repo_link="https://github.com/sivathees/erpnext_sri_lanka.git",
+			branch="main",
+			status="Failed",
+		)
+		failed_doc.save()
+		frappe.local.installed_apps = ["frappe", "erpnext"]
+		enqueue_uninstall("erpnext_sri_lanka")
+		with (
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_res) as mock_run2,
+			patch("app_installer.app_installer.doctype.app_installer.app_installer.os.path.isdir", return_value=False),
+		):
+			_run_uninstall_job("erpnext_sri_lanka", remove_from_bench=1)
+		self.assertNotIn("erpnext_sri_lanka", _DOCS_DB)
+		self.assertEqual(mock_run2.call_count, 2)
 
 	def test_check_updates_fetch_head_fallback_and_list_view_columns(self):
 		import json
