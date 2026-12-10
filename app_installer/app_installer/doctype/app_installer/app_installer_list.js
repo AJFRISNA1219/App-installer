@@ -1,14 +1,13 @@
 function derive_app_name_from_url(repo_link) {
-	const raw = (repo_link || "").trim().replace(/\/+$/, "");
+	var raw = (repo_link || "").trim().replace(/\/+$/, "");
 	if (!raw || !raw.includes("/")) {
 		return "";
 	}
-	let repo = raw.split("/").pop() || "";
+	var repo = raw.split("/").pop() || "";
 	if (repo.endsWith(".git")) {
 		repo = repo.slice(0, -4);
 	}
-	const normalized = repo.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-	return /^[a-z]/.test(normalized) ? normalized : "";
+	return format_app_display_name(repo);
 }
 
 function open_add_new_app_dialog(listview) {
@@ -35,7 +34,9 @@ function open_add_new_app_dialog(listview) {
 				fieldname: "app_name",
 				fieldtype: "Data",
 				label: __("App Name"),
-				description: __("Auto-filled from GitHub URL if left blank (lowercase letters, digits, underscores)"),
+				description: __(
+					"Auto-filled from GitHub URL if left blank (capital first letter, lowercase letters, digits, and spaces only)"
+				),
 			},
 			{
 				fieldname: "branch",
