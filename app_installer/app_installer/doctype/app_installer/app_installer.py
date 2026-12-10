@@ -14,7 +14,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import get_bench_path
 
-APP_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
+APP_NAME_PATTERN = re.compile(r"^[A-Z][a-z0-9 ]*\Z")
+MODULE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
 GITHUB_URL_PATTERN = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?\Z")
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9_./-]+\Z")
 PROTECTED_CORE_APPS = frozenset({"frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"})
@@ -28,9 +29,57 @@ CORE_APP_REPOS = {
 }
 
 
+def format_app_display_name(value: Optional[str]) -> str:
+	"""Format an app or repo name with leading capital, lowercase rest, digits, and spaces only."""
+	cleaned = re.sub(r"[^a-zA-Z0-9]+", " ", (value or "").strip()).strip().lower()
+	if not cleaned or not cleaned[0].isalpha():
+		return ""
+	return cleaned[0].upper() + cleaned[1:]
+
+
+def _to_module_slug(value: Optional[str]) -> str:
+	"""Convert a display App Name or repo segment into a lowercase underscore Python module slug."""
+	return re.sub(r"[^a-z0-9]+", "_", (value or "").strip().lower()).strip("_")
+
+
+def _derive_repo_slug(repo_link: Optional[str]) -> str:
+	"""Extract a lowercase underscore module slug from a GitHub repository URL."""
+	raw = (repo_link or "").strip().rstrip("/")
+	if not raw or "/" not in raw:
+		return ""
+	repo_part = raw.rsplit("/", 1)[-1]
+	if repo_part.endswith(".git"):
+		repo_part = repo_part[:-4]
+	slug = _to_module_slug(repo_part)
+	return slug if slug and slug[0].isalpha() else ""
+
+
+def _resolve_module_name(
+	app_name: Optional[str],
+	repo_link: Optional[str] = None,
+	bench_dir: Optional[str] = None,
+) -> str:
+	"""Resolve the underlying bench/Python module name for an App Installer entry."""
+	name_slug = _to_module_slug(app_name)
+	repo_slug = _derive_repo_slug(repo_link)
+
+	if bench_dir:
+		if name_slug and os.path.isdir(os.path.join(bench_dir, "apps", name_slug)):
+			return name_slug
+		if repo_slug and os.path.isdir(os.path.join(bench_dir, "apps", repo_slug)):
+			return repo_slug
+
+	installed = set(frappe.get_installed_apps() or []) if hasattr(frappe, "get_installed_apps") else set()
+	if name_slug and name_slug in installed:
+		return name_slug
+	if repo_slug and repo_slug in installed:
+		return repo_slug
+	return name_slug or repo_slug
+
+
 def is_protected_core_app(app_name: Optional[str]) -> bool:
-	"""Return True if app_name is a protected core/framework app."""
-	return (app_name or "").strip() in PROTECTED_CORE_APPS
+	"""Return True if app_name corresponds to a protected core/framework app."""
+	return _to_module_slug(app_name) in PROTECTED_CORE_APPS
 
 
 def _now_timestamp() -> str:
@@ -179,17 +228,14 @@ def _strip_prefix(value: str, prefix: str) -> str:
 
 
 def derive_app_name_from_repo(repo_link: str | None) -> str:
-	"""Derive a valid lowercase Frappe app_name from a GitHub repository URL."""
+	"""Derive a valid App Name (capital first letter, lowercase/digits/spaces only) from a GitHub URL."""
 	raw = (repo_link or "").strip().rstrip("/")
 	if not raw or "/" not in raw:
 		return ""
 	repo_part = raw.rsplit("/", 1)[-1]
 	if repo_part.endswith(".git"):
 		repo_part = repo_part[:-4]
-	normalized = re.sub(r"[^a-z0-9_]+", "_", repo_part.lower()).strip("_")
-	if not normalized or not normalized[0].isalpha():
-		return ""
-	return normalized
+	return format_app_display_name(repo_part)
 
 
 def parse_grant_roles(grant_roles: str | None) -> list[str]:
@@ -218,7 +264,9 @@ def validate_app_installer_inputs(app_name: str | None, repo_link: str | None, b
 	app_val = app_name or ""
 	if not APP_NAME_PATTERN.match(app_val):
 		frappe.throw(
-			_("App Name must start with a lowercase letter and contain only lowercase letters, digits, and underscores.")
+			_(
+				"App Name must start with a capital letter and contain only lowercase letters, digits, and spaces (no special characters)."
+			)
 		)
 
 	repo_val = repo_link or ""
@@ -399,7 +447,8 @@ def grant_app_access(name: str, roles: str | None = None) -> dict:
 		doc.grant_roles = (roles or "").strip() or "System Manager"
 		doc.save()
 
-	summary = _apply_app_access(doc.app_name, getattr(doc, "grant_roles", None))
+	module_name = _resolve_module_name(doc.app_name, getattr(doc, "repo_link", None), get_bench_path())
+	summary = _apply_app_access(module_name, getattr(doc, "grant_roles", None))
 	access_log = (
 		f"=== Configure App Access ===\n"
 		f"Roles: {', '.join(summary['roles']) or 'None matched'}\n"
@@ -463,32 +512,42 @@ def sync_installed_apps() -> Dict[str, object]:
 	skipped: List[str] = []
 
 	db_exists = getattr(getattr(frappe, "db", None), "exists", None)
-	for app_name in installed_apps:
-		if not APP_NAME_PATTERN.match(app_name or ""):
-			skipped.append(app_name)
+	for module_name in installed_apps:
+		if not MODULE_NAME_PATTERN.match(module_name or ""):
+			skipped.append(module_name)
 			continue
 
-		installed_ver = _read_installed_version(bench_dir, app_name)
-		exists = bool(db_exists("App Installer", app_name)) if callable(db_exists) else False
-		if exists:
-			doc = frappe.get_doc("App Installer", app_name)
+		display_name = format_app_display_name(module_name)
+		if not display_name or not APP_NAME_PATTERN.match(display_name):
+			skipped.append(module_name)
+			continue
+
+		installed_ver = _read_installed_version(bench_dir, module_name)
+		has_display = bool(db_exists("App Installer", display_name)) if callable(db_exists) else False
+		has_legacy = (
+			not has_display and display_name != module_name and bool(db_exists("App Installer", module_name))
+			if callable(db_exists)
+			else False
+		)
+		if has_display or has_legacy:
+			target_name = display_name if has_display else module_name
+			doc = frappe.get_doc("App Installer", target_name)
 			doc.check_permission("write")
 			if doc.status not in ("Installing", "Uninstalling") and getattr(doc, "update_status", None) != "Updating":
-				doc.status = "Installed"
-				doc.installed_version = installed_ver
+				doc.db_set("status", "Installed")
+				doc.db_set("installed_version", installed_ver)
 				if not getattr(doc, "update_status", None):
-					doc.update_status = "Unknown"
-				doc.save()
-			updated.append(app_name)
+					doc.db_set("update_status", "Unknown")
+			updated.append(target_name)
 		else:
-			repo_link, branch = _detect_git_repo_and_branch(bench_dir, app_name)
+			repo_link, branch = _detect_git_repo_and_branch(bench_dir, module_name)
 			if not repo_link or not GITHUB_URL_PATTERN.match(repo_link):
-				skipped.append(app_name)
+				skipped.append(module_name)
 				continue
 			doc = frappe.get_doc(
 				{
 					"doctype": "App Installer",
-					"app_name": app_name,
+					"app_name": display_name,
 					"repo_link": repo_link,
 					"branch": branch,
 					"grant_roles": "System Manager",
@@ -503,7 +562,7 @@ def sync_installed_apps() -> Dict[str, object]:
 				doc.insert()
 			else:
 				doc.save()
-			created.append(app_name)
+			created.append(display_name)
 
 	frappe.db.commit()
 	return {
@@ -579,19 +638,20 @@ def _read_remote_version(app_path: str, remote_ref: str, app_name: str) -> str:
 def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 	"""Fetch remote branch metadata for an installed app and persist update status fields."""
 	app_name = (getattr(doc, "app_name", None) or "").strip()
+	module_name = _resolve_module_name(app_name, getattr(doc, "repo_link", None), bench_dir)
 	branch = (getattr(doc, "branch", None) or "").strip() or "main"
-	if not APP_NAME_PATTERN.match(app_name):
+	if not MODULE_NAME_PATTERN.match(module_name):
 		raise ValueError("Invalid app name: {0}".format(app_name))
 	if ".." in branch or not BRANCH_PATTERN.match(branch):
 		raise ValueError("Invalid branch name: {0}".format(branch))
 
-	app_path = os.path.join(bench_dir, "apps", app_name)
+	app_path = os.path.join(bench_dir, "apps", module_name)
 	if not os.path.isdir(app_path):
 		raise RuntimeError("App directory not found: {0}".format(app_path))
 
 	prev_update_status = getattr(doc, "update_status", None) or "Unknown"
 	prev_commit_summary = getattr(doc, "latest_commit_summary", None) or ""
-	installed_ver = _read_installed_version(bench_dir, app_name)
+	installed_ver = _read_installed_version(bench_dir, module_name)
 
 	fetch_res = subprocess.run(
 		["git", "fetch", "--no-tags", "origin", branch],
@@ -615,7 +675,7 @@ def _check_app_updates(doc, bench_dir: str) -> Dict[str, object]:
 		raise RuntimeError(err_msg)
 
 	remote_ref = _resolve_remote_ref(app_path, branch)
-	available_ver = _read_remote_version(app_path, remote_ref, app_name)
+	available_ver = _read_remote_version(app_path, remote_ref, module_name)
 
 	rev_res = subprocess.run(
 		["git", "rev-list", "--count", "HEAD..{0}".format(remote_ref)],
@@ -859,7 +919,7 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 1) -> Dict[str, object
 	doc.check_permission("write")
 	if is_protected_core_app(doc.app_name):
 		frappe.throw(_("Cannot uninstall protected core app '{0}'.").format(doc.app_name))
-	if not APP_NAME_PATTERN.match(doc.app_name or ""):
+	if not APP_NAME_PATTERN.match(doc.app_name or "") and not MODULE_NAME_PATTERN.match(doc.app_name or ""):
 		frappe.throw(_("Invalid App Name: {0}").format(doc.app_name))
 	_check_busy_state(doc)
 	if doc.status not in ("Installed", "Failed"):
@@ -899,7 +959,7 @@ def _read_required_apps(bench_dir: str, app_name: str) -> list[str]:
 								if not isinstance(item, str):
 									continue
 								raw = item.strip().split("/")[-1]
-								if APP_NAME_PATTERN.match(raw):
+								if MODULE_NAME_PATTERN.match(raw):
 									deps.append(raw)
 							return deps
 	except Exception:
@@ -1004,8 +1064,16 @@ def _run_install_job(app_doc_name: str) -> None:
 			raise RuntimeError("Current Frappe site could not be determined.")
 
 		bench_cmd = _resolve_bench_executable(bench_dir)
-		app_path = os.path.join(bench_dir, "apps", doc.app_name)
+		module_name = _resolve_module_name(doc.app_name, doc.repo_link, bench_dir)
+		if not MODULE_NAME_PATTERN.match(module_name or ""):
+			raise ValueError("Could not derive valid module name from: {0}".format(doc.app_name))
+		app_path = os.path.join(bench_dir, "apps", module_name)
 		installed_apps = set(frappe.get_installed_apps() or [])
+		apps_root = os.path.join(bench_dir, "apps")
+		try:
+			before_apps = set(os.listdir(apps_root)) if os.path.isdir(apps_root) else set()
+		except OSError:
+			before_apps = set()
 
 		pre_install_steps = [
 			("Site Backup", [bench_cmd, "--site", site, "backup"], False),
@@ -1014,16 +1082,6 @@ def _run_install_job(app_doc_name: str) -> None:
 				[bench_cmd, "get-app", "--branch", doc.branch, "--skip-assets", doc.repo_link],
 				os.path.isdir(app_path),
 			),
-		]
-		post_download_steps = [
-			(
-				"Install App on Site",
-				[bench_cmd, "--site", site, "install-app", doc.app_name, "--force"],
-				doc.app_name in installed_apps,
-			),
-			("Run Site Migrate", [bench_cmd, "--site", site, "migrate"], False),
-			("Build App Assets", [bench_cmd, "build", "--app", doc.app_name], False),
-			("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], False),
 		]
 
 		def run_step(title: str, cmd_list: list[str], should_skip: bool) -> bool:
@@ -1068,10 +1126,31 @@ def _run_install_job(app_doc_name: str) -> None:
 			if not run_step(title, cmd_list, should_skip):
 				return
 
+		if not os.path.isdir(app_path) and os.path.isdir(apps_root):
+			try:
+				after_apps = set(os.listdir(apps_root))
+			except OSError:
+				after_apps = set()
+			new_dirs = [d for d in (after_apps - before_apps) if MODULE_NAME_PATTERN.match(d) and os.path.isdir(os.path.join(apps_root, d))]
+			if len(new_dirs) == 1:
+				module_name = new_dirs[0]
+				app_path = os.path.join(apps_root, module_name)
+
+		post_download_steps = [
+			(
+				"Install App on Site",
+				[bench_cmd, "--site", site, "install-app", module_name, "--force"],
+				module_name in installed_apps,
+			),
+			("Run Site Migrate", [bench_cmd, "--site", site, "migrate"], False),
+			("Build App Assets", [bench_cmd, "build", "--app", module_name], False),
+			("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], False),
+		]
+
 		deps_to_install: list[str] = []
 		deps_to_build: list[str] = []
-		seen_deps: set[str] = {doc.app_name}
-		pending_deps = list(_read_required_apps(bench_dir, doc.app_name))
+		seen_deps: set[str] = {module_name}
+		pending_deps = list(_read_required_apps(bench_dir, module_name))
 		while pending_deps:
 			req_app = pending_deps.pop(0)
 			if req_app in seen_deps:
@@ -1099,8 +1178,8 @@ def _run_install_job(app_doc_name: str) -> None:
 				if nested_dep not in seen_deps:
 					pending_deps.append(nested_dep)
 
-		if _ensure_app_in_apps_txt(bench_dir, doc.app_name):
-			log_sections.append(f"=== Register App ===\nAdded '{doc.app_name}' to sites/apps.txt.")
+		if _ensure_app_in_apps_txt(bench_dir, module_name):
+			log_sections.append(f"=== Register App ===\nAdded '{module_name}' to sites/apps.txt.")
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
 
@@ -1125,7 +1204,7 @@ def _run_install_job(app_doc_name: str) -> None:
 			if not run_step(title, cmd_list, should_skip):
 				return
 
-		access_summary = _apply_app_access(doc.app_name, getattr(doc, "grant_roles", None))
+		access_summary = _apply_app_access(module_name, getattr(doc, "grant_roles", None))
 		if access_summary["roles"] or access_summary["modules"]:
 			log_sections.append(
 				"=== Configure App Access ===\n"
@@ -1138,7 +1217,7 @@ def _run_install_job(app_doc_name: str) -> None:
 			doc.db_set("log", "\n\n".join(log_sections))
 
 		doc.db_set("status", "Installed")
-		installed_ver = _read_installed_version(bench_dir, doc.app_name)
+		installed_ver = _read_installed_version(bench_dir, module_name)
 		doc.db_set("installed_version", installed_ver)
 		doc.db_set("available_version", installed_ver)
 		doc.db_set("commits_behind", 0)
@@ -1197,7 +1276,8 @@ def _run_update_job(app_doc_name: str) -> None:
 			raise RuntimeError("Current Frappe site could not be determined.")
 
 		bench_cmd = _resolve_bench_executable(bench_dir)
-		app_path = os.path.join(bench_dir, "apps", doc.app_name)
+		module_name = _resolve_module_name(doc.app_name, getattr(doc, "repo_link", None), bench_dir)
+		app_path = os.path.join(bench_dir, "apps", module_name)
 		if not os.path.isdir(app_path):
 			raise RuntimeError("App directory does not exist: {0}".format(app_path))
 
@@ -1206,7 +1286,7 @@ def _run_update_job(app_doc_name: str) -> None:
 			("Fetch Updates", ["git", "fetch", "origin", doc.branch], app_path),
 			("Pull Fast-Forward", ["git", "pull", "--ff-only", "origin", doc.branch], app_path),
 			("Run Site Migrate", [bench_cmd, "--site", site, "migrate"], bench_dir),
-			("Build App Assets", [bench_cmd, "build", "--app", doc.app_name], bench_dir),
+			("Build App Assets", [bench_cmd, "build", "--app", module_name], bench_dir),
 			("Clear Site Cache", [bench_cmd, "--site", site, "clear-cache"], bench_dir),
 		]
 
@@ -1222,7 +1302,7 @@ def _run_update_job(app_doc_name: str) -> None:
 			):
 				return
 
-		installed_ver = _read_installed_version(bench_dir, doc.app_name)
+		installed_ver = _read_installed_version(bench_dir, module_name)
 		doc.db_set("installed_version", installed_ver)
 		doc.db_set("available_version", installed_ver)
 		doc.db_set("commits_behind", 0)
@@ -1344,25 +1424,27 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 	try:
 		if is_protected_core_app(doc.app_name):
 			raise RuntimeError("Cannot uninstall protected core app '{0}'.".format(doc.app_name))
-		if not APP_NAME_PATTERN.match(doc.app_name or ""):
-			raise ValueError("Invalid App Name: {0}".format(doc.app_name))
 
 		bench_dir = get_bench_path()
+		module_name = _resolve_module_name(doc.app_name, getattr(doc, "repo_link", None), bench_dir)
+		if not MODULE_NAME_PATTERN.match(module_name or ""):
+			raise ValueError("Invalid App Name: {0}".format(doc.app_name))
+
 		site = getattr(frappe.local, "site", None)
 		if not site:
 			raise RuntimeError("Current Frappe site could not be determined.")
 
 		bench_cmd = _resolve_bench_executable(bench_dir)
 		installed_apps = set(frappe.get_installed_apps() or [])
-		app_path = os.path.join(bench_dir, "apps", doc.app_name)
+		app_path = os.path.join(bench_dir, "apps", module_name)
 
 		if not _execute_logged_step(
 			doc, log_sections, "Site Backup", [bench_cmd, "--site", site, "backup"], bench_dir
 		):
 			return
 
-		if doc.app_name in installed_apps:
-			uninstall_cmd = [bench_cmd, "--site", site, "uninstall-app", doc.app_name, "--yes"]
+		if module_name in installed_apps:
+			uninstall_cmd = [bench_cmd, "--site", site, "uninstall-app", module_name, "--yes"]
 			uninstall_res = subprocess.run(
 				uninstall_cmd,
 				cwd=bench_dir,
@@ -1387,9 +1469,9 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
 			if uninstall_res.returncode != 0:
-				_cleanup_app_site_records(doc.app_name, doc.name)
+				_cleanup_app_site_records(module_name, doc.name)
 				log_sections.append(
-					"=== Fallback Site Cleanup ===\nCleaned remaining site metadata for '{0}'.".format(doc.app_name)
+					"=== Fallback Site Cleanup ===\nCleaned remaining site metadata for '{0}'.".format(module_name)
 				)
 				doc.db_set("log", "\n\n".join(log_sections))
 				frappe.db.commit()
@@ -1398,11 +1480,11 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
 
-		_cleanup_app_site_records(doc.app_name, doc.name)
+		_cleanup_app_site_records(module_name, doc.name)
 
 		if int(remove_from_bench if remove_from_bench is not None else 1):
 			if os.path.isdir(app_path):
-				rm_cmd = [bench_cmd, "remove-app", doc.app_name]
+				rm_cmd = [bench_cmd, "remove-app", module_name]
 				rm_res = subprocess.run(
 					rm_cmd,
 					cwd=bench_dir,
@@ -1419,7 +1501,7 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 				doc.db_set("log", "\n\n".join(log_sections))
 				frappe.db.commit()
 
-			bench_cleanup_notes = _cleanup_app_bench_files(bench_dir, doc.app_name)
+			bench_cleanup_notes = _cleanup_app_bench_files(bench_dir, module_name)
 			if bench_cleanup_notes:
 				log_sections.append("=== Bench Files Cleanup ===\n" + "\n".join(bench_cleanup_notes))
 				doc.db_set("log", "\n\n".join(log_sections))

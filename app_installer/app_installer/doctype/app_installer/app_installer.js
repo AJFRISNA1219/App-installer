@@ -1,6 +1,14 @@
+function to_module_slug(app_name) {
+	return (app_name || "")
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "_")
+		.replace(/^_+|_+$/g, "");
+}
+
 function is_protected_core_app(app_name) {
 	return ["frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"].includes(
-		(app_name || "").trim()
+		to_module_slug(app_name)
 	);
 }
 
@@ -24,8 +32,15 @@ function derive_app_name_from_repo(repo_link) {
 	if (repo.endsWith(".git")) {
 		repo = repo.slice(0, -4);
 	}
-	var normalized = repo.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-	return /^[a-z]/.test(normalized) ? normalized : "";
+	var cleaned = repo
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase();
+	if (!cleaned || !/^[a-z]/.test(cleaned)) {
+		return "";
+	}
+	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
 function stop_install_polling(frm) {

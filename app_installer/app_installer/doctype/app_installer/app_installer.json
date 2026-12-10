@@ -31,7 +31,7 @@
    "reqd": 1
   },
   {
-   "description": "Lowercase Python module name (auto-filled from repository link if blank)",
+   "description": "Must start with a capital letter and contain only lowercase letters, digits, and spaces (auto-filled from repository link if blank)",
    "fieldname": "app_name",
    "fieldtype": "Data",
    "in_list_view": 1,
@@ -135,7 +135,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-09 16:55:00.000000",
+ "modified": "2026-12-10 09:35:00.000000",
  "modified_by": "Administrator",
  "module": "App Installer",
  "name": "App Installer",
