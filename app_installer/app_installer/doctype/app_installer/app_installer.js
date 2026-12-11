@@ -1,6 +1,14 @@
+function to_module_slug(app_name) {
+	return (app_name || "")
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "_")
+		.replace(/^_+|_+$/g, "");
+}
+
 function is_protected_core_app(app_name) {
 	return ["frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"].includes(
-		(app_name || "").trim()
+		to_module_slug(app_name)
 	);
 }
 
@@ -24,8 +32,15 @@ function derive_app_name_from_repo(repo_link) {
 	if (repo.endsWith(".git")) {
 		repo = repo.slice(0, -4);
 	}
-	var normalized = repo.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-	return /^[a-z]/.test(normalized) ? normalized : "";
+	var cleaned = repo
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ")
+		.toLowerCase();
+	if (!cleaned || !/^[a-z]/.test(cleaned)) {
+		return "";
+	}
+	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
 function stop_install_polling(frm) {
@@ -44,6 +59,25 @@ function start_install_polling(frm) {
 	frm._install_poll_timer = setInterval(() => {
 		if (cur_frm !== frm || !is_app_busy(frm.doc)) {
 			stop_install_polling(frm);
+			return;
+		}
+		if (frm.doc.status === "Uninstalling") {
+			frappe.db.exists("App Installer", frm.doc.name).then((exists) => {
+				if (cur_frm !== frm) {
+					stop_install_polling(frm);
+					return;
+				}
+				if (!exists) {
+					stop_install_polling(frm);
+					frappe.show_alert({
+						message: __("{0} uninstalled and removed.", [frm.doc.app_name || frm.doc.name]),
+						indicator: "green",
+					});
+					frappe.set_route("List", "App Installer");
+					return;
+				}
+				frm.reload_doc();
+			});
 			return;
 		}
 		frm.reload_doc();
@@ -136,7 +170,7 @@ function open_uninstall_dialog(frm) {
 		frappe.msgprint(__("An operation is already in progress for this app."));
 		return;
 	}
-	if (frm.doc.status !== "Installed") {
+	if (frm.doc.status !== "Installed" && frm.doc.status !== "Failed") {
 		frappe.msgprint(__("App is not currently Installed."));
 		return;
 	}
@@ -150,7 +184,7 @@ function open_uninstall_dialog(frm) {
 				options:
 					"<p class='text-danger'>" +
 					__(
-						"This will back up the site and uninstall <strong>{0}</strong> from the active site. Its DocTypes and app tables will be removed from this site.",
+						"This will back up the site, uninstall <strong>{0}</strong> from the active site, remove it from bench (if checked), and delete this App Installer entry.",
 						[frappe.utils.escape_html(frm.doc.app_name || frm.doc.name)]
 					) +
 					"</p>",
@@ -159,7 +193,7 @@ function open_uninstall_dialog(frm) {
 				fieldname: "remove_from_bench",
 				fieldtype: "Check",
 				label: __("Also remove app from bench (bench remove-app)"),
-				default: 0,
+				default: 1,
 			},
 		],
 		primary_action_label: __("Uninstall"),
@@ -255,7 +289,9 @@ frappe.ui.form.on("App Installer", {
 		render_update_headline(frm);
 
 		var is_core = is_protected_core_app(frm.doc.app_name);
-		frm.toggle_display("uninstall_btn", frm.doc.status === "Installed" && !is_core);
+		var can_uninstall =
+			(frm.doc.status === "Installed" || frm.doc.status === "Failed") && !is_core;
+		frm.toggle_display("uninstall_btn", can_uninstall);
 
 		if (frm.is_new()) {
 			return;
@@ -279,14 +315,14 @@ frappe.ui.form.on("App Installer", {
 				frm.add_custom_button(__("Update"), () => run_enqueue_update(frm));
 			}
 			frm.add_custom_button(__("Add Access"), () => run_grant_access(frm));
-			if (!is_core) {
-				var $uninstall_btn = frm.add_custom_button(__("Uninstall"), () =>
-					open_uninstall_dialog(frm)
-				);
-				$uninstall_btn.removeClass("btn-default btn-secondary").addClass("btn-danger");
-			}
 		} else {
 			frm.page.set_primary_action(__("Install"), () => run_enqueue_install(frm, 0));
+		}
+		if (can_uninstall) {
+			var $uninstall_btn = frm.add_custom_button(__("Uninstall"), () =>
+				open_uninstall_dialog(frm)
+			);
+			$uninstall_btn.removeClass("btn-default btn-secondary").addClass("btn-danger");
 		}
 	},
 
