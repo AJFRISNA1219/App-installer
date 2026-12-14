@@ -1231,6 +1231,7 @@ class TestAppInstaller(unittest.TestCase):
 
 		with (
 			patch.object(frappe.db, "exists", side_effect=fake_exists),
+			patch.object(frappe.db, "has_column", return_value=True, create=True),
 			patch.object(frappe.db, "delete", create=True) as mock_delete,
 			patch.object(frappe, "get_all", side_effect=fake_get_all),
 			patch.object(frappe, "get_doc", side_effect=fake_get_doc),
@@ -1242,6 +1243,56 @@ class TestAppInstaller(unittest.TestCase):
 		self.assertEqual(summary["updated_workspaces"], 0)
 		self.assertEqual(summary["updated_icons"], 1)
 		self.assertTrue(fake_icon.saved)
+
+	def test_apply_app_access_skips_desktop_icon_query_on_v15_schema(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		queried_doctypes = []
+
+		def fake_exists(dt, name=None):
+			return dt in ("Role", "DocType")
+
+		def fake_has_column(dt, col):
+			if dt == "Desktop Icon":
+				return False
+			return True
+
+		def fake_get_all(dt, filters=None, pluck=None, **kwargs):
+			queried_doctypes.append(dt)
+			if dt == "Module Def":
+				return ["Telegram Approvals Alerts"]
+			if dt == "Has Role":
+				return ["Administrator"]
+			if dt == "Block Module":
+				return []
+			if dt == "Workspace":
+				return []
+			if dt == "Desktop Icon":
+				raise AssertionError("Desktop Icon should not be queried when app/icon_type columns are absent")
+			return []
+
+		with (
+			patch.object(frappe.db, "exists", side_effect=fake_exists),
+			patch.object(frappe.db, "has_column", side_effect=fake_has_column, create=True),
+			patch.object(frappe, "get_all", side_effect=fake_get_all),
+		):
+			summary = _apply_app_access("telegram_approvals_alerts", "System Manager")
+
+		self.assertEqual(summary["modules"], ["Telegram Approvals Alerts"])
+		self.assertEqual(summary["updated_icons"], 0)
+		self.assertNotIn("Desktop Icon", queried_doctypes)
+
+		# Also fail safely when neither has_column nor get_meta is available
+		queried_doctypes.clear()
+		with (
+			patch.object(frappe.db, "exists", side_effect=fake_exists),
+			patch.object(frappe, "get_all", side_effect=fake_get_all),
+		):
+			fallback_summary = _apply_app_access("telegram_approvals_alerts", "System Manager")
+
+		self.assertEqual(fallback_summary["updated_icons"], 0)
+		self.assertNotIn("Desktop Icon", queried_doctypes)
 
 	def test_sidebar_and_v16_metadata_compatibility(self):
 		pkg_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))

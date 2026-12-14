@@ -415,6 +415,24 @@ class AppInstaller(Document):
 		validate_app_installer_inputs(self.app_name, self.repo_link, self.branch)
 
 
+def _doctype_has_columns(doctype: str, columns: tuple[str, ...]) -> bool:
+	"""Return True when doctype contains all given columns (for Frappe v15/v16 schema differences)."""
+	has_column = getattr(getattr(frappe, "db", None), "has_column", None)
+	if callable(has_column):
+		try:
+			return all(bool(has_column(doctype, col)) for col in columns)
+		except Exception:
+			return False
+	get_meta = getattr(frappe, "get_meta", None)
+	if callable(get_meta):
+		try:
+			meta = get_meta(doctype)
+			return all(bool(meta.has_field(col)) for col in columns)
+		except Exception:
+			return False
+	return False
+
+
 def _apply_app_access(app_name: str, grant_roles: str | None = None) -> dict:
 	"""Unblock installed app modules and sync Desk Workspace/Icon roles for authorized roles."""
 	target_roles = parse_grant_roles(grant_roles)
@@ -478,7 +496,7 @@ def _apply_app_access(app_name: str, grant_roles: str | None = None) -> dict:
 					except Exception:
 						pass
 
-	if frappe.db.exists("DocType", "Desktop Icon"):
+	if frappe.db.exists("DocType", "Desktop Icon") and _doctype_has_columns("Desktop Icon", ("app", "icon_type")):
 		icons = frappe.get_all("Desktop Icon", filters={"app": app_name}, fields=["name", "app", "icon_type"])
 		for row in icons or []:
 			icon_doc = frappe.get_doc("Desktop Icon", row["name"])
