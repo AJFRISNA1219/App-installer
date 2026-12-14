@@ -23,6 +23,41 @@ function is_app_busy(doc) {
 	);
 }
 
+function format_app_display_name(app_name) {
+	var tokens = {
+		erpnext: "ERPNext",
+		erp: "ERP",
+		sl: "SL",
+		hrms: "HRMS",
+		hr: "HR",
+		crm: "CRM",
+		pos: "POS",
+		api: "API",
+		ui: "UI",
+		ai: "AI",
+	};
+	var cleaned = (app_name || "")
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ");
+	if (!cleaned || !/^[a-zA-Z]/.test(cleaned)) {
+		return "";
+	}
+	return cleaned
+		.split(" ")
+		.map((word) => {
+			var lower = word.toLowerCase();
+			if (Object.prototype.hasOwnProperty.call(tokens, lower)) {
+				return tokens[lower];
+			}
+			if (word === lower) {
+				return word.charAt(0).toUpperCase() + word.slice(1);
+			}
+			return word;
+		})
+		.join(" ");
+}
+
 function derive_app_name_from_repo(repo_link) {
 	var raw = (repo_link || "").trim().replace(/\/+$/, "");
 	if (!raw || !raw.includes("/")) {
@@ -32,15 +67,7 @@ function derive_app_name_from_repo(repo_link) {
 	if (repo.endsWith(".git")) {
 		repo = repo.slice(0, -4);
 	}
-	var cleaned = repo
-		.replace(/[^a-zA-Z0-9]+/g, " ")
-		.trim()
-		.replace(/\s+/g, " ")
-		.toLowerCase();
-	if (!cleaned || !/^[a-z]/.test(cleaned)) {
-		return "";
-	}
-	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+	return format_app_display_name(repo);
 }
 
 function stop_install_polling(frm) {
@@ -62,21 +89,41 @@ function start_install_polling(frm) {
 			return;
 		}
 		if (frm.doc.status === "Uninstalling") {
-			frappe.db.exists("App Installer", frm.doc.name).then((exists) => {
-				if (cur_frm !== frm) {
+			frappe.call({
+				method: "frappe.client.get_value",
+				args: {
+					doctype: "App Installer",
+					filters: { name: frm.doc.name },
+					fieldname: ["status", "log"],
+				},
+				callback(r) {
+					if (cur_frm !== frm) {
+						stop_install_polling(frm);
+						return;
+					}
+					var msg = r && r.message;
+					if (!msg || !msg.status) {
+						stop_install_polling(frm);
+						frappe.show_alert({
+							message: __("{0} uninstalled and removed.", [frm.doc.app_name || frm.doc.name]),
+							indicator: "green",
+						});
+						frappe.set_route("List", "App Installer");
+						return;
+					}
+					if (msg.status === "Failed") {
+						stop_install_polling(frm);
+						frm.reload_doc();
+						return;
+					}
+					if (msg.log && frm.doc.log !== msg.log) {
+						frm.doc.log = msg.log;
+						frm.refresh_field("log");
+					}
+				},
+				error() {
 					stop_install_polling(frm);
-					return;
-				}
-				if (!exists) {
-					stop_install_polling(frm);
-					frappe.show_alert({
-						message: __("{0} uninstalled and removed.", [frm.doc.app_name || frm.doc.name]),
-						indicator: "green",
-					});
-					frappe.set_route("List", "App Installer");
-					return;
-				}
-				frm.reload_doc();
+				},
 			});
 			return;
 		}
@@ -208,11 +255,12 @@ function open_uninstall_dialog(frm) {
 				freeze: true,
 				freeze_message: __("Queueing app uninstall..."),
 				callback() {
+					stop_install_polling(frm);
 					frappe.show_alert({
 						message: __("Uninstall queued for {0}.", [frm.doc.app_name || frm.doc.name]),
 						indicator: "orange",
 					});
-					frm.reload_doc();
+					frappe.set_route("List", "App Installer");
 				},
 			});
 		},
