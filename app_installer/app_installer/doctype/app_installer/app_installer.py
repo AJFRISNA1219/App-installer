@@ -15,8 +15,22 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import get_bench_path
 
-APP_NAME_PATTERN = re.compile(r"^[A-Z][a-z0-9 ]*\Z")
+APP_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9 ]*\Z")
 MODULE_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*\Z")
+APP_NAME_INPUT_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_ ]*\Z")
+_LEGACY_APP_NAME_PATTERN = MODULE_NAME_PATTERN
+KNOWN_DISPLAY_TOKENS = {
+	"erpnext": "ERPNext",
+	"erp": "ERP",
+	"sl": "SL",
+	"hrms": "HRMS",
+	"hr": "HR",
+	"crm": "CRM",
+	"pos": "POS",
+	"api": "API",
+	"ui": "UI",
+	"ai": "AI",
+}
 GITHUB_URL_PATTERN = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?\Z")
 BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9_./-]+\Z")
 PROTECTED_CORE_APPS = frozenset({"frappe", "erpnext", "hrms", "payments", "webshop", "app_installer"})
@@ -31,16 +45,35 @@ CORE_APP_REPOS = {
 
 
 def format_app_display_name(value: Optional[str]) -> str:
-	"""Format an app or repo name with leading capital, lowercase rest, digits, and spaces only."""
-	cleaned = re.sub(r"[^a-zA-Z0-9]+", " ", (value or "").strip()).strip().lower()
+	"""Format an app or repo name into a clean human-readable title (e.g. erpnext_sri_lanka -> ERPNext Sri Lanka)."""
+	cleaned = re.sub(r"[^a-zA-Z0-9]+", " ", (value or "").strip()).strip()
 	if not cleaned or not cleaned[0].isalpha():
 		return ""
-	return cleaned[0].upper() + cleaned[1:]
+	words: List[str] = []
+	for word in cleaned.split():
+		lower = word.lower()
+		if lower in KNOWN_DISPLAY_TOKENS:
+			words.append(KNOWN_DISPLAY_TOKENS[lower])
+		elif word.islower():
+			words.append(word[0].upper() + word[1:])
+		else:
+			words.append(word)
+	return " ".join(words)
 
 
 def _to_module_slug(value: Optional[str]) -> str:
 	"""Convert a display App Name or repo segment into a lowercase underscore Python module slug."""
 	return re.sub(r"[^a-z0-9]+", "_", (value or "").strip().lower()).strip("_")
+
+
+def normalize_app_name(value: Optional[str]) -> str:
+	"""Preserve clean display App Name or convert underscore slugs (e.g. erpnext_sri_lanka -> ERPNext Sri Lanka)."""
+	raw = (value or "").strip()
+	if "_" in raw and APP_NAME_INPUT_PATTERN.match(raw):
+		formatted = format_app_display_name(raw)
+		if APP_NAME_PATTERN.match(formatted):
+			return formatted
+	return raw
 
 
 def _derive_repo_slug(repo_link: Optional[str]) -> str:
@@ -291,7 +324,7 @@ def _strip_prefix(value: str, prefix: str) -> str:
 
 
 def derive_app_name_from_repo(repo_link: str | None) -> str:
-	"""Derive a valid App Name (capital first letter, lowercase/digits/spaces only) from a GitHub URL."""
+	"""Derive a human-readable App Name (e.g. ERPNext Sri Lanka) from a GitHub URL."""
 	raw = (repo_link or "").strip().rstrip("/")
 	if not raw or "/" not in raw:
 		return ""
@@ -322,15 +355,22 @@ def _require_app_installer_access(ptype: str = "write") -> None:
 	frappe.only_for("System Manager")
 
 
-def validate_app_installer_inputs(app_name: str | None, repo_link: str | None, branch: str | None) -> None:
+def validate_app_installer_inputs(
+	app_name: str | None,
+	repo_link: str | None,
+	branch: str | None,
+	allow_legacy_app_name: bool = False,
+) -> None:
 	"""Validate app_name, GitHub HTTPS repo_link, and git branch against strict allowlists."""
 	app_val = app_name or ""
 	if not APP_NAME_PATTERN.match(app_val):
-		frappe.throw(
-			_(
-				"App Name must start with a capital letter and contain only lowercase letters, digits, and spaces (no special characters)."
+		is_legacy = bool(allow_legacy_app_name and _LEGACY_APP_NAME_PATTERN.match(app_val))
+		if not is_legacy:
+			frappe.throw(
+				_(
+					"App Name must start with a letter and contain only letters, digits, and spaces (no underscores or special characters)."
+				)
 			)
-		)
 
 	repo_val = repo_link or ""
 	if not GITHUB_URL_PATTERN.match(repo_val):
@@ -352,10 +392,20 @@ def validate_app_installer_inputs(app_name: str | None, repo_link: str | None, b
 class AppInstaller(Document):
 	"""DocType representing a standalone GitHub Frappe app to install via bench."""
 
+	def autoname(self):
+		# Frappe blocks a doc name equal to its DocType name ("App Installer").
+		if (self.app_name or "").strip().lower() == "app installer":
+			self.name = "app-installer"
+
 	def before_validate(self):
 		self.repo_link = (self.repo_link or "").strip()
 		self.app_name = (self.app_name or "").strip()
 		self.branch = (self.branch or "").strip() or "main"
+		is_unsaved = not getattr(self, "name", None) or (
+			callable(getattr(self, "is_new", None)) and self.is_new()
+		)
+		if is_unsaved and self.app_name:
+			self.app_name = normalize_app_name(self.app_name)
 		if not self.app_name and self.repo_link:
 			derived = derive_app_name_from_repo(self.repo_link)
 			if derived:
@@ -467,7 +517,8 @@ def add_new_app(
 	_require_app_installer_access("create")
 
 	clean_repo = (repo_link or "").strip()
-	clean_app = (app_name or "").strip() or derive_app_name_from_repo(clean_repo)
+	raw_app = (app_name or "").strip()
+	clean_app = normalize_app_name(raw_app) if raw_app else derive_app_name_from_repo(clean_repo)
 	clean_branch = (branch or "").strip() or "main"
 	clean_roles = (grant_roles or "").strip() or "System Manager"
 	validate_app_installer_inputs(clean_app, clean_repo, clean_branch)
@@ -548,6 +599,25 @@ def enqueue_install(name: str, force_retry: int | bool = 0) -> dict:
 	if getattr(doc, "update_status", None) == "Updating":
 		frappe.throw(_("Update is already in progress for {0}.").format(doc.name))
 
+	bench_dir = get_bench_path()
+	module_name = _resolve_module_name(doc.app_name, getattr(doc, "repo_link", None), bench_dir)
+	installed_apps = set(frappe.get_installed_apps() or []) if hasattr(frappe, "get_installed_apps") else set()
+	app_path = os.path.join(bench_dir, "apps", module_name) if module_name else ""
+	if module_name and module_name in installed_apps and app_path and os.path.isdir(app_path):
+		_ensure_app_in_apps_txt(bench_dir, module_name)
+		_apply_app_access(module_name, getattr(doc, "grant_roles", None))
+		installed_ver = _read_installed_version(bench_dir, module_name)
+		doc.status = "Installed"
+		doc.installed_version = installed_ver
+		doc.available_version = installed_ver
+		doc.commits_behind = 0
+		doc.update_status = "Up to Date"
+		doc.last_checked = _now_timestamp()
+		doc.log = "App '{0}' is already installed on this site; synced status and access.\n".format(module_name)
+		doc.save()
+		frappe.db.commit()
+		return {"name": doc.name, "status": doc.status}
+
 	doc.status = "Installing"
 	doc.log = "Queued installation...\n"
 	doc.save()
@@ -580,7 +650,26 @@ def sync_installed_apps() -> Dict[str, object]:
 	updated: List[str] = []
 	skipped: List[str] = []
 
-	db_exists = getattr(getattr(frappe, "db", None), "exists", None)
+	existing_rows = (
+		list(frappe.get_all("App Installer", fields=["name", "app_name", "repo_link"]) or [])
+		if hasattr(frappe, "get_all")
+		else []
+	)
+	exact_names: Dict[str, str] = {}
+	lower_names: Dict[str, str] = {}
+	by_module: Dict[str, str] = {}
+	for row in existing_rows:
+		r_name = row.get("name") if isinstance(row, dict) else getattr(row, "name", None)
+		r_app = row.get("app_name") if isinstance(row, dict) else getattr(row, "app_name", None)
+		r_repo = row.get("repo_link") if isinstance(row, dict) else getattr(row, "repo_link", None)
+		if not r_name:
+			continue
+		exact_names[r_name] = r_name
+		lower_names.setdefault(r_name.lower(), r_name)
+		resolved_mod = _resolve_module_name(r_app or r_name, r_repo, bench_dir)
+		if resolved_mod:
+			by_module.setdefault(resolved_mod, r_name)
+
 	for module_name in installed_apps:
 		if not MODULE_NAME_PATTERN.match(module_name or ""):
 			skipped.append(module_name)
@@ -592,22 +681,48 @@ def sync_installed_apps() -> Dict[str, object]:
 			continue
 
 		installed_ver = _read_installed_version(bench_dir, module_name)
-		has_display = bool(db_exists("App Installer", display_name)) if callable(db_exists) else False
-		has_legacy = (
-			not has_display and display_name != module_name and bool(db_exists("App Installer", module_name))
-			if callable(db_exists)
-			else False
+		old_display_name = module_name.replace("_", " ").strip().capitalize()
+		target_name = (
+			exact_names.get(display_name)
+			or exact_names.get(old_display_name)
+			or exact_names.get(module_name)
+			or lower_names.get(display_name.lower())
+			or lower_names.get(module_name.lower())
+			or by_module.get(module_name)
 		)
-		if has_display or has_legacy:
-			target_name = display_name if has_display else module_name
+
+		if target_name:
 			doc = frappe.get_doc("App Installer", target_name)
 			doc.check_permission("write")
-			if doc.status not in ("Installing", "Uninstalling") and getattr(doc, "update_status", None) != "Updating":
+			if doc.status != "Uninstalling" and getattr(doc, "update_status", None) != "Updating":
+				should_rename = doc.name != display_name and (
+					"_" in doc.name
+					or doc.name == old_display_name
+					or doc.name.lower() == display_name.lower()
+					or doc.name.lower() == module_name.lower()
+				)
+				if should_rename and hasattr(frappe, "rename_doc"):
+					rename_target = "app-installer" if display_name.lower() == "app installer" else display_name
+					if doc.name != rename_target:
+						try:
+							renamed = frappe.rename_doc(
+								"App Installer",
+								doc.name,
+								rename_target,
+								force=True,
+								merge=False,
+							)
+							doc = frappe.get_doc("App Installer", renamed or rename_target)
+						except Exception:
+							pass
+				if doc.app_name != display_name:
+					doc.db_set("app_name", display_name)
+				_ensure_app_in_apps_txt(bench_dir, module_name)
 				doc.db_set("status", "Installed")
 				doc.db_set("installed_version", installed_ver)
 				if not getattr(doc, "update_status", None):
 					doc.db_set("update_status", "Unknown")
-			updated.append(target_name)
+			updated.append(doc.name)
 		else:
 			repo_link, branch = _detect_git_repo_and_branch(bench_dir, module_name)
 			if not repo_link or not GITHUB_URL_PATTERN.match(repo_link):
@@ -961,7 +1076,7 @@ def enqueue_update(name: str) -> Dict[str, object]:
 	doc.check_permission("write")
 	if hasattr(doc, "before_validate"):
 		doc.before_validate()
-	validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch)
+	validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch, allow_legacy_app_name=True)
 	_check_busy_state(doc)
 	if doc.status != "Installed":
 		frappe.throw(_("App {0} must be Installed before updating.").format(doc.app_name))
@@ -989,7 +1104,7 @@ def enqueue_uninstall(name: str, remove_from_bench: int = 1) -> Dict[str, object
 	doc.check_permission("write")
 	if is_protected_core_app(doc.app_name):
 		frappe.throw(_("Cannot uninstall protected core app '{0}'.").format(doc.app_name))
-	if not APP_NAME_PATTERN.match(doc.app_name or "") and not MODULE_NAME_PATTERN.match(doc.app_name or ""):
+	if not APP_NAME_PATTERN.match(doc.app_name or "") and not _LEGACY_APP_NAME_PATTERN.match(doc.app_name or ""):
 		frappe.throw(_("Invalid App Name: {0}").format(doc.app_name))
 	_check_busy_state(doc)
 	if doc.status not in ("Installed", "Failed"):
@@ -1158,6 +1273,15 @@ def _run_install_job(app_doc_name: str) -> None:
 			),
 		]
 
+		added_apps_txt: list[str] = []
+
+		def rollback_apps_txt() -> None:
+			for added_app in added_apps_txt:
+				try:
+					_remove_app_from_apps_txt(bench_dir, added_app)
+				except Exception:
+					pass
+
 		def run_step(title: str, cmd_list: list[str], should_skip: bool) -> bool:
 			if should_skip:
 				log_sections.append(f"=== {title} ===\nSkipped (already present).")
@@ -1191,6 +1315,7 @@ def _run_install_job(app_doc_name: str) -> None:
 			frappe.db.commit()
 
 			if result.returncode != 0:
+				rollback_apps_txt()
 				doc.db_set("status", "Failed")
 				frappe.db.commit()
 				return False
@@ -1244,6 +1369,7 @@ def _run_install_job(app_doc_name: str) -> None:
 				deps_to_install.append(req_app)
 				deps_to_build.append(req_app)
 			if _ensure_app_in_apps_txt(bench_dir, req_app):
+				added_apps_txt.append(req_app)
 				log_sections.append(f"=== Register Dependency ({req_app}) ===\nAdded '{req_app}' to sites/apps.txt.")
 				doc.db_set("log", "\n\n".join(log_sections))
 				frappe.db.commit()
@@ -1253,6 +1379,7 @@ def _run_install_job(app_doc_name: str) -> None:
 					pending_deps.append(nested_dep)
 
 		if _ensure_app_in_apps_txt(bench_dir, module_name):
+			added_apps_txt.append(module_name)
 			log_sections.append(f"=== Register App ===\nAdded '{module_name}' to sites/apps.txt.")
 			doc.db_set("log", "\n\n".join(log_sections))
 			frappe.db.commit()
@@ -1298,12 +1425,38 @@ def _run_install_job(app_doc_name: str) -> None:
 		doc.db_set("update_status", "Up to Date")
 		doc.db_set("last_checked", _now_timestamp())
 		frappe.db.commit()
+		_reload_web_server(bench_dir, bench_cmd)
 
 	except Exception as exc:
+		if "rollback_apps_txt" in locals():
+			rollback_apps_txt()
 		log_sections.append("=== Error ===\n{0}".format(exc))
 		doc.db_set("log", "\n\n".join(log_sections))
 		doc.db_set("status", "Failed")
 		frappe.db.commit()
+
+
+def _reload_web_server(bench_dir: str, bench_cmd: str) -> None:
+	"""Reload web workers via bench restart (production) and touch app.py for dev reloader."""
+	try:
+		subprocess.run(
+			[bench_cmd, "restart"],
+			cwd=bench_dir,
+			capture_output=True,
+			text=True,
+			check=False,
+			timeout=30,
+		)
+	except Exception:
+		pass
+
+	# In dev mode (`bench start`), `bench restart` may return 0 as a no-op without restarting `web.1`.
+	try:
+		app_py = os.path.join(bench_dir, "apps", "frappe", "frappe", "app.py")
+		if os.path.isfile(app_py):
+			os.utime(app_py, None)
+	except Exception:
+		pass
 
 
 def _execute_logged_step(
@@ -1342,7 +1495,7 @@ def _run_update_job(app_doc_name: str) -> None:
 	log_sections: List[str] = []
 
 	try:
-		validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch)
+		validate_app_installer_inputs(doc.app_name, doc.repo_link, doc.branch, allow_legacy_app_name=True)
 
 		bench_dir = get_bench_path()
 		site = getattr(frappe.local, "site", None)
@@ -1384,6 +1537,7 @@ def _run_update_job(app_doc_name: str) -> None:
 		doc.db_set("update_status", "Up to Date")
 		doc.db_set("last_checked", _now_timestamp())
 		frappe.db.commit()
+		_reload_web_server(bench_dir, bench_cmd)
 
 	except Exception as exc:
 		log_sections.append("=== Error ===\n{0}".format(exc))
@@ -1600,6 +1754,7 @@ def _run_uninstall_job(app_doc_name: str, remove_from_bench: int = 1) -> None:
 			except TypeError:
 				frappe.delete_doc("App Installer", doc.name, ignore_permissions=True)
 		frappe.db.commit()
+		_reload_web_server(bench_dir, bench_cmd)
 
 	except Exception as exc:
 		log_sections.append("=== Error ===\n{0}".format(exc))

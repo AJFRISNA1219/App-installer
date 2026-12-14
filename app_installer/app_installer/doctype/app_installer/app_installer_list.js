@@ -1,3 +1,38 @@
+function format_app_display_name(app_name) {
+	var tokens = {
+		erpnext: "ERPNext",
+		erp: "ERP",
+		sl: "SL",
+		hrms: "HRMS",
+		hr: "HR",
+		crm: "CRM",
+		pos: "POS",
+		api: "API",
+		ui: "UI",
+		ai: "AI",
+	};
+	var cleaned = (app_name || "")
+		.replace(/[^a-zA-Z0-9]+/g, " ")
+		.trim()
+		.replace(/\s+/g, " ");
+	if (!cleaned || !/^[a-zA-Z]/.test(cleaned)) {
+		return "";
+	}
+	return cleaned
+		.split(" ")
+		.map((word) => {
+			var lower = word.toLowerCase();
+			if (Object.prototype.hasOwnProperty.call(tokens, lower)) {
+				return tokens[lower];
+			}
+			if (word === lower) {
+				return word.charAt(0).toUpperCase() + word.slice(1);
+			}
+			return word;
+		})
+		.join(" ");
+}
+
 function derive_app_name_from_url(repo_link) {
 	var raw = (repo_link || "").trim().replace(/\/+$/, "");
 	if (!raw || !raw.includes("/")) {
@@ -35,7 +70,7 @@ function open_add_new_app_dialog(listview) {
 				fieldtype: "Data",
 				label: __("App Name"),
 				description: __(
-					"Auto-filled from GitHub URL if left blank (capital first letter, lowercase letters, digits, and spaces only)"
+					"Auto-filled from GitHub URL if left blank (e.g. ERPNext Sri Lanka — letters, digits, and spaces only)"
 				),
 			},
 			{
@@ -83,17 +118,7 @@ function open_add_new_app_dialog(listview) {
 	d.show();
 }
 
-function format_app_display_name(app_name) {
-	var cleaned = (app_name || "")
-		.replace(/[^a-zA-Z0-9]+/g, " ")
-		.trim()
-		.replace(/\s+/g, " ")
-		.toLowerCase();
-	if (!cleaned) {
-		return "";
-	}
-	return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-}
+// Display formatter uses top-level format_app_display_name helper.
 
 frappe.listview_settings["App Installer"] = {
 	hide_name_column: true,
@@ -107,6 +132,8 @@ frappe.listview_settings["App Installer"] = {
 		available_version(value, df, doc) {
 			var esc = frappe.utils.escape_html;
 			var ver = (value || "").trim();
+			var installed_ver = (doc && doc.installed_version ? String(doc.installed_version) : "").trim();
+			var behind = (doc && parseInt(doc.commits_behind, 10)) || 0;
 			var update_status = (doc && doc.update_status) || "Unknown";
 			var color_map = {
 				"Update Available": "blue",
@@ -116,9 +143,15 @@ frappe.listview_settings["App Installer"] = {
 			};
 			var color = color_map[update_status] || "gray";
 			var badge = `<span class="indicator-pill ${color}" style="margin-left: 6px;">${esc(__(update_status))}</span>`;
+			var suffix =
+				update_status === "Update Available" && behind > 0 && (!ver || ver === installed_ver)
+					? ` <span class="text-muted">(+${behind})</span>`
+					: "";
 			var ver_html = ver
-				? `<span>${esc(ver)}</span>`
-				: `<span class="text-muted">&mdash;</span>`;
+				? `<span>${esc(ver)}${suffix}</span>`
+				: behind > 0
+					? `<span class="text-muted">+${behind}</span>`
+					: `<span class="text-muted">&mdash;</span>`;
 			return ver_html + badge;
 		},
 	},
@@ -126,6 +159,10 @@ frappe.listview_settings["App Installer"] = {
 	refresh(listview) {
 		if (!listview || !listview.$result) {
 			return;
+		}
+		if (listview._busy_poll_timer) {
+			clearTimeout(listview._busy_poll_timer);
+			listview._busy_poll_timer = null;
 		}
 		listview.$result.find(".list-subject a").each(function () {
 			var $link = $(this);
@@ -136,6 +173,18 @@ frappe.listview_settings["App Installer"] = {
 				$link.attr("title", formatted);
 			}
 		});
+		var has_busy = (listview.data || []).some(
+			(d) =>
+				d &&
+				(d.status === "Installing" || d.status === "Uninstalling" || d.update_status === "Updating")
+		);
+		if (has_busy) {
+			listview._busy_poll_timer = setTimeout(() => {
+				if (typeof cur_list !== "undefined" && cur_list === listview && listview.refresh) {
+					listview.refresh();
+				}
+			}, 5000);
+		}
 	},
 
 	onload(listview) {
