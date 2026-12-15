@@ -7,7 +7,10 @@ import importlib
 import os
 import re
 import shutil
+import site
 import subprocess
+import sys
+import sysconfig
 from typing import Dict, List, Optional
 
 import frappe
@@ -431,6 +434,76 @@ def _doctype_has_columns(doctype: str, columns: tuple[str, ...]) -> bool:
 		except Exception:
 			return False
 	return False
+
+
+_ALLOWED_PERSIST_FIELDS = frozenset(
+	{"log", "status", "update_status", "installed_version", "available_version", "commits_behind", "last_checked"}
+)
+
+
+def _refresh_python_import_paths(bench_dir: str, app_names: List[str] | None = None) -> None:
+	"""Refresh site-packages .pth entries and sys.path so newly installed apps import in-process."""
+	site_dirs: list[str] = []
+	try:
+		site_dirs.extend(site.getsitepackages())
+	except Exception:
+		pass
+	for key in ("purelib", "platlib"):
+		try:
+			path = sysconfig.get_path(key)
+		except Exception:
+			path = None
+		if path:
+			site_dirs.append(path)
+
+	for sp in dict.fromkeys(site_dirs):
+		if sp and os.path.isdir(sp):
+			try:
+				site.addsitedir(sp)
+			except Exception:
+				pass
+
+	for app_name in app_names or []:
+		if not app_name:
+			continue
+		app_dir = os.path.join(bench_dir, "apps", app_name)
+		for candidate in (app_dir, os.path.join(app_dir, "src")):
+			if os.path.isdir(candidate) and candidate not in sys.path:
+				sys.path.insert(0, candidate)
+
+	importlib.invalidate_caches()
+
+
+def _safe_persist_job_fields(doc, fields: Dict[str, object]) -> None:
+	"""Persist App Installer fields with direct DB fallback if doc.db_set triggers broken app_hooks."""
+	doc_name = getattr(doc, "name", None) or getattr(doc, "app_name", None)
+	for field, value in fields.items():
+		if field not in _ALLOWED_PERSIST_FIELDS:
+			continue
+		setattr(doc, field, value)
+		try:
+			doc.db_set(field, value)
+			continue
+		except Exception:
+			pass
+		if doc_name and hasattr(frappe, "db"):
+			persisted = False
+			if hasattr(frappe.db, "set_value"):
+				try:
+					frappe.db.set_value("App Installer", doc_name, field, value, update_modified=False)
+					persisted = True
+				except Exception:
+					pass
+			if not persisted and hasattr(frappe.db, "sql"):
+				try:
+					frappe.db.sql(
+						f"UPDATE `tabApp Installer` SET `{field}` = %s WHERE `name` = %s",
+						(value, doc_name),
+					)
+				except Exception:
+					pass
+	if hasattr(frappe, "db") and hasattr(frappe.db, "commit"):
+		frappe.db.commit()
 
 
 def _apply_app_access(app_name: str, grant_roles: str | None = None) -> dict:
@@ -1329,13 +1402,11 @@ def _run_install_job(app_doc_name: str) -> None:
 					check=False,
 				)
 			log_sections.append(_format_step_output(title, cmd_list, result))
-			doc.db_set("log", "\n\n".join(log_sections))
-			frappe.db.commit()
+			_safe_persist_job_fields(doc, {"log": "\n\n".join(log_sections)})
 
 			if result.returncode != 0:
 				rollback_apps_txt()
-				doc.db_set("status", "Failed")
-				frappe.db.commit()
+				_safe_persist_job_fields(doc, {"status": "Failed"})
 				return False
 			return True
 
@@ -1419,10 +1490,13 @@ def _run_install_job(app_doc_name: str) -> None:
 				(f"Build Dependency Assets ({dep_app})", [bench_cmd, "build", "--app", dep_app], False),
 			)
 
+		_refresh_python_import_paths(bench_dir, [module_name, *deps_to_install])
+
 		for title, cmd_list, should_skip in post_download_steps:
 			if not run_step(title, cmd_list, should_skip):
 				return
 
+		_refresh_python_import_paths(bench_dir, [module_name, *deps_to_install])
 		access_summary = _apply_app_access(module_name, getattr(doc, "grant_roles", None))
 		if access_summary["roles"] or access_summary["modules"]:
 			log_sections.append(
@@ -1449,9 +1523,13 @@ def _run_install_job(app_doc_name: str) -> None:
 		if "rollback_apps_txt" in locals():
 			rollback_apps_txt()
 		log_sections.append("=== Error ===\n{0}".format(exc))
-		doc.db_set("log", "\n\n".join(log_sections))
-		doc.db_set("status", "Failed")
-		frappe.db.commit()
+		_safe_persist_job_fields(
+			doc,
+			{
+				"log": "\n\n".join(log_sections),
+				"status": "Failed",
+			},
+		)
 
 
 def _reload_web_server(bench_dir: str, bench_cmd: str) -> None:

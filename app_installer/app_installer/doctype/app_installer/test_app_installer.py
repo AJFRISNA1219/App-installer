@@ -171,10 +171,12 @@ from app_installer.app_installer.doctype.app_installer.app_installer import (
 	_get_dependency_branch,
 	_read_installed_version,
 	_read_required_apps,
+	_refresh_python_import_paths,
 	_reload_web_server,
 	_run_install_job,
 	_run_uninstall_job,
 	_run_update_job,
+	_safe_persist_job_fields,
 	add_new_app,
 	check_updates,
 	derive_app_name_from_repo,
@@ -1331,6 +1333,115 @@ class TestAppInstaller(unittest.TestCase):
 			):
 				_reload_web_server(tmpdir, "bench")
 			self.assertGreater(os.stat(app_py).st_mtime, 1000.0)
+
+	def test_run_install_job_refreshes_python_import_paths_before_apply_app_access(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		import importlib
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			mod_name = "fresh_worker_plugin_pkg"
+			app_dir = os.path.join(tmpdir, "apps", mod_name)
+			pkg_dir = os.path.join(app_dir, mod_name)
+			os.makedirs(os.path.join(tmpdir, "sites"), exist_ok=True)
+			os.makedirs(pkg_dir, exist_ok=True)
+			with open(os.path.join(tmpdir, "sites", "apps.txt"), "w", encoding="utf-8") as fh:
+				fh.write("frappe\nerpnext\n")
+			with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as fh:
+				fh.write('__version__ = "0.0.1"\n')
+			with open(os.path.join(pkg_dir, "hooks.py"), "w", encoding="utf-8") as fh:
+				fh.write('app_name = "fresh_worker_plugin_pkg"\n')
+
+			doc = AppInstaller(
+				name="Fresh Worker Plugin",
+				app_name="Fresh Worker Plugin",
+				repo_link="https://github.com/org/fresh_worker_plugin_pkg.git",
+				branch="risna",
+				grant_roles="System Manager",
+				status="Installing",
+			)
+			doc.save()
+			frappe.local.installed_apps = ["frappe", "erpnext"]
+
+			ok_proc = subprocess.CompletedProcess(args=["bench"], returncode=0, stdout="ok\n", stderr="")
+			imported_during_access = {}
+
+			def fake_apply_access(app_name, grant_roles=None):
+				hooks_mod = importlib.import_module(f"{app_name}.hooks")
+				imported_during_access["app_name"] = getattr(hooks_mod, "app_name", None)
+				return {
+					"roles": ["System Manager"],
+					"modules": ["Fresh Worker Plugin"],
+					"unblocked_users": 0,
+					"updated_workspaces": 0,
+					"updated_icons": 0,
+				}
+
+			saved_sys_path = list(sys.path)
+			try:
+				with (
+					patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+					patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_proc),
+					patch("app_installer.app_installer.doctype.app_installer.app_installer._apply_app_access", side_effect=fake_apply_access),
+				):
+					_run_install_job("Fresh Worker Plugin")
+			finally:
+				sys.path[:] = saved_sys_path
+				for k in list(sys.modules):
+					if k == mod_name or k.startswith(f"{mod_name}."):
+						sys.modules.pop(k, None)
+
+			self.assertEqual(imported_during_access.get("app_name"), mod_name)
+			self.assertEqual(doc.status, "Installed")
+
+	def test_run_install_job_persists_failed_status_when_db_set_raises_hook_error(self):
+		if HAS_REAL_FRAPPE:
+			return
+
+		with tempfile.TemporaryDirectory() as tmpdir:
+			os.makedirs(os.path.join(tmpdir, "sites"), exist_ok=True)
+			os.makedirs(os.path.join(tmpdir, "apps", "broken_hook_app"), exist_ok=True)
+			with open(os.path.join(tmpdir, "sites", "apps.txt"), "w", encoding="utf-8") as fh:
+				fh.write("frappe\nerpnext\n")
+
+			doc = AppInstaller(
+				name="Broken Hook App",
+				app_name="Broken Hook App",
+				repo_link="https://github.com/org/broken_hook_app.git",
+				branch="main",
+				status="Installing",
+			)
+			doc.save()
+			frappe.local.installed_apps = ["frappe", "erpnext"]
+
+			ok_proc = subprocess.CompletedProcess(args=["bench"], returncode=0, stdout="ok\n", stderr="")
+			sql_calls = []
+
+			def broken_db_set(field, value):
+				raise ModuleNotFoundError("No module named 'broken_hook_app'")
+
+			doc.db_set = broken_db_set
+
+			def fake_sql(query, params=None):
+				sql_calls.append((query, params))
+
+			with (
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.get_bench_path", return_value=tmpdir),
+				patch("app_installer.app_installer.doctype.app_installer.app_installer.subprocess.run", return_value=ok_proc),
+				patch(
+					"app_installer.app_installer.doctype.app_installer.app_installer._apply_app_access",
+					side_effect=ModuleNotFoundError("No module named 'broken_hook_app'"),
+				),
+				patch.object(frappe.db, "sql", fake_sql, create=True),
+			):
+				_run_install_job("Broken Hook App")
+
+			self.assertEqual(doc.status, "Failed")
+			self.assertIn("=== Error ===", doc.log)
+			self.assertIn("broken_hook_app", doc.log)
+			self.assertTrue(any("SET `status` = %s" in q and p == ("Failed", "Broken Hook App") for q, p in sql_calls))
+			self.assertTrue(any("SET `log` = %s" in q for q, _ in sql_calls))
 
 
 if __name__ == "__main__":
